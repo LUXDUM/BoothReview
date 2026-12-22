@@ -3,11 +3,8 @@ import { createApp, type AppDeps } from "../src/routes/http.js";
 import { parseConfig } from "../src/config.js";
 import { createMemoryRepository } from "./helpers/memory-repo.js";
 import { createRateLimiter } from "../src/lib/rate-limit.js";
-import { authorHash } from "../src/lib/hash.js";
 import { silentLogger } from "./helpers/logger.js";
 
-const ANON_A = "c9bf9e57-1685-4c89-bafb-ffb5c70f1f2d";
-const ANON_B = "f81d4fae-7dec-11d0-a765-00a0c91e6bf6";
 const TOKEN = "unit-test-admin-token-0123456789";
 
 let deps: AppDeps;
@@ -17,7 +14,6 @@ beforeAll(async () => {
   const config = parseConfig({
     NODE_ENV: "test",
     DATABASE_URL: "postgres://localhost:5432/test",
-    PEPPER: "unit-test-pepper-0123456789",
     ADMIN_TOKEN: TOKEN,
     MIN_BODY_LEN: "10",
     RATE_LIMIT_POST_PER_IP_PER_5MIN: "50",
@@ -29,15 +25,18 @@ beforeAll(async () => {
   // --- seed ---
   // item100: ★5 公開 (通報2) / ★3 公開
   // item200: ★4 非表示 (通報1) / ★2 削除
-  await repo.upsertReview({ itemId: 100, authorHashHex: authorHash(config.pepper, ANON_A), rating: 5, body: "最高の名刺です!" });
-  await repo.upsertReview({ itemId: 100, authorHashHex: authorHash(config.pepper, ANON_B), rating: 3, body: "まあまあです。" });
-  await repo.upsertReview({ itemId: 200, authorHashHex: authorHash(config.pepper, ANON_A), rating: 4, body: "良い商品でした。" });
-  const r1 = await repo.upsertReview({ itemId: 200, authorHashHex: authorHash(config.pepper, ANON_B), rating: 2, body: "期待ほどでは…" });
-  await repo.addReport(1, authorHash(config.pepper, ANON_B));
-  await repo.addReport(1, authorHash(config.pepper, ANON_A));
-  await repo.addReport(3, authorHash(config.pepper, ANON_B));
+  const userA = await repo.upsertUser({ discordId: "1001", username: "alice", displayName: "alice", avatarUrl: null });
+  const userB = await repo.upsertUser({ discordId: "1002", username: "bob", displayName: "bob", avatarUrl: null });
+  await repo.upsertReview({ itemId: 100, userId: userA.id, rating: 5, body: "最高の名刺です!", shop: "shopa" });
+  await repo.upsertReview({ itemId: 100, userId: userB.id, rating: 3, body: "まあまあです。" });
+  await repo.upsertReview({ itemId: 200, userId: userA.id, rating: 4, body: "良い商品でした。" });
+  const r1 = await repo.upsertReview({ itemId: 200, userId: userB.id, rating: 2, body: "期待ほどでは…" });
+  await repo.addReport(1, userB.id);
+  const userC = await repo.upsertUser({ discordId: "1003", username: "carol", displayName: "carol", avatarUrl: null });
+  await repo.addReport(1, userC.id);
+  await repo.addReport(3, userB.id);
   await repo.setStatus(3, "hidden", "auto_report");
-  await repo.deleteOwnReview(r1.review.id, authorHash(config.pepper, ANON_B));
+  await repo.deleteOwnReview(r1.review.id, userB.id);
 });
 
 beforeEach(() => {
@@ -74,7 +73,8 @@ describe("GET /v1/admin/stats", () => {
     });
     const d = (await res.json()) as { topReported: Array<{ id: number; reportCount: number }> };
     expect(d.topReported.length).toBe(2);
-    expect(d.topReported[0]).toMatchObject({ id: 1, reportCount: 2 });
+    expect(d.topReported[0]).toMatchObject({ id: 1, reportCount: 2, shop: "shopa" });
+    expect(JSON.stringify(d)).not.toContain("authorHash");
     expect(d.topReported[1]).toMatchObject({ id: 3, reportCount: 1 });
   });
 

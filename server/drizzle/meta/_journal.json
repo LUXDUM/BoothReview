@@ -29,6 +29,13 @@
       "when": 1792743739631,
       "tag": "0003_dusty_sentry",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1797934156713,
+      "tag": "0004_discord_oauth_login",
+      "breakpoints": true
     }
   ]
 }

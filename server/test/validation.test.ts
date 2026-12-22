@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  anonIdSchema,
   createBodySchema,
   createPerPageSchema,
   itemIdSchema,
@@ -49,7 +48,7 @@ describe("body schema", () => {
   });
 });
 
-describe("rating / item id / anon id", () => {
+describe("rating / item id", () => {
   it("accepts rating 1..5 integers only", async () => {
     const { ratingSchema } = await import("../src/lib/validation.js");
     expect(ratingSchema.safeParse(3).success).toBe(true);
@@ -69,11 +68,6 @@ describe("rating / item id / anon id", () => {
     expect(itemIdSchema.safeParse("99999999999999").success).toBe(false);
   });
 
-  it("validates anon id UUID format", () => {
-    expect(anonIdSchema.safeParse("c9bf9e57-1685-4c89-bafb-ffb5c70f1f2d").success).toBe(true);
-    expect(anonIdSchema.safeParse("not-a-uuid").success).toBe(false);
-    expect(anonIdSchema.safeParse("").success).toBe(false);
-  });
 
   it("clamps perPage", () => {
     expect(perPageSchema.safeParse("1").success).toBe(true);

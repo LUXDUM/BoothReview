@@ -3,21 +3,20 @@ import { createApp, type AppDeps } from "../src/routes/http.js";
 import { parseConfig } from "../src/config.js";
 import { createMemoryRepository } from "./helpers/memory-repo.js";
 import { createRateLimiter } from "../src/lib/rate-limit.js";
-import { authorHash } from "../src/lib/hash.js";
+import { loginAs } from "./helpers/auth.js";
 import { silentLogger } from "./helpers/logger.js";
 
-const A = "c9bf9e57-1685-4c89-bafb-ffb5c70f1f2d";
-const B = "f81d4fae-7dec-11d0-a765-00a0c91e6bf6";
+let A: Record<string, string> = {};
+let B: Record<string, string> = {};
 const ADMIN = "unit-test-admin-token-0123456789";
 
 let deps: AppDeps;
 let app: ReturnType<typeof createApp>;
 
-beforeAll(() => {
+beforeAll(async () => {
   const config = parseConfig({
     NODE_ENV: "test",
     DATABASE_URL: "postgres://localhost:5432/test",
-    PEPPER: "unit-test-pepper-0123456789",
     ADMIN_TOKEN: ADMIN,
     MIN_BODY_LEN: "10",
     RATE_LIMIT_POST_PER_IP_PER_5MIN: "50",
@@ -25,17 +24,24 @@ beforeAll(() => {
   const repo = createMemoryRepository();
   deps = { config, repo, limiter: createRateLimiter(), logger: silentLogger };
   app = createApp(deps);
+  A = (await loginAs(repo, "1001", "alice")).headers;
+  B = (await loginAs(repo, "1002", "bob")).headers;
 });
 
 beforeEach(() => {
   deps.limiter.reset();
 });
 
-async function post(item: number, rating: number, body: string, anonId: string): Promise<Response> {
+async function post(
+  item: number,
+  rating: number,
+  body: string,
+  headers: Record<string, string>,
+): Promise<Response> {
   return app.request(`/v1/items/${item}/reviews`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ rating, body, anonId }),
+    headers: { "content-type": "application/json", ...headers },
+    body: JSON.stringify({ rating, body }),
   });
 }
 
@@ -64,37 +70,33 @@ describe("一括評価 API (GET /v1/items/ratings)", () => {
   });
 });
 
-describe("公開レビューの匿名ID短縮ハッシュ", () => {
-  it("『author』で短縮ハッシュ (8文字) を返す / UUIDは返さない", async () => {
+describe("公開レビューの作者表示", () => {
+  it("『author』でDiscord表示名・ユーザー名を返す", async () => {
     const res = await app.request("/v1/items/8711621/reviews");
-    const d = (await res.json()) as { reviews: Array<{ author: string }> };
-    expect(d.reviews[0].author).toMatch(/^[0-9a-f]{8}$/);
-    const body = JSON.stringify(d);
-    expect(body).not.toContain(A);
+    const d = (await res.json()) as {
+      reviews: Array<{ author: { displayName: string; username: string } }>;
+    };
+    expect(d.reviews.map((r) => r.author.username).sort()).toEqual(["alice", "bob"]);
+    expect(JSON.stringify(d)).not.toContain("authorHash");
   });
 });
 
-describe("管理画面の匿名ID検索 + 削除", () => {
+describe("管理画面の作者検索 + 削除", () => {
   const auth = { authorization: `Bearer ${ADMIN}` };
 
-  it("anonId (生UUID) でレビューを検索できる", async () => {
-    const res = await app.request(`/v1/admin/reviews?anonId=${A}`, { headers: auth });
+  it("Discordユーザー名でレビューを検索できる", async () => {
+    const res = await app.request("/v1/admin/reviews?author=alice", { headers: auth });
     expect(res.status).toBe(200);
     const d = (await res.json()) as {
-      reviews: Array<{ id: number; author: string; status: string }>;
+      reviews: Array<{ id: number; author: { username: string }; status: string }>;
     };
-    // 匿名A のレビューのみ (8711621 * 1件 + 9311621 * 1件)
+    // alice のレビューのみ (8711621 * 1件 + 9311621 * 1件)
     expect(d.reviews.length).toBe(2);
-    expect(d.reviews.every((r) => r.author === authorHash("unit-test-pepper-0123456789", A).slice(0, 8))).toBe(true);
-  });
-
-  it("不正な anonId は 400", async () => {
-    const res = await app.request("/v1/admin/reviews?anonId=not-a-uuid", { headers: auth });
-    expect(res.status).toBe(400);
+    expect(d.reviews.every((r) => r.author.username === "alice")).toBe(true);
   });
 
   it("管理PATCH (status: deleted) で削除でき、公開側から消える", async () => {
-    // 匿名B のレビュー (id 2) を削除
+    // bob のレビュー (id 2) を削除
     const res = await app.request("/v1/admin/reviews/2", {
       method: "PATCH",
       headers: { "content-type": "application/json", ...auth },

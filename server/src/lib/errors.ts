@@ -8,6 +8,7 @@ export type ErrorCode =
   | "CONFLICT"
   | "ALREADY_REPORTED"
   | "RATE_LIMITED"
+  | "SERVICE_UNAVAILABLE"
   | "INTERNAL_ERROR";
 
 const STATUS_BY_CODE: Record<ErrorCode, number> = {
@@ -18,6 +19,7 @@ const STATUS_BY_CODE: Record<ErrorCode, number> = {
   CONFLICT: 409,
   ALREADY_REPORTED: 409,
   RATE_LIMITED: 429,
+  SERVICE_UNAVAILABLE: 503,
   INTERNAL_ERROR: 500,
 };
 
@@ -37,7 +39,7 @@ export class AppError extends Error {
 
 export const Errors = {
   validation: (message: string) => new AppError("VALIDATION_ERROR", message),
-  unauthorized: (message = "admin token required") =>
+  unauthorized: (message = "login required") =>
     new AppError("UNAUTHORIZED", message),
   forbidden: (message = "you can only modify your own review") =>
     new AppError("FORBIDDEN", message),
@@ -51,6 +53,8 @@ export const Errors = {
     }),
   internal: (message = "internal server error") =>
     new AppError("INTERNAL_ERROR", message),
+  serviceUnavailable: (message = "service unavailable") =>
+    new AppError("SERVICE_UNAVAILABLE", message),
 };
 
 export function errorBody(code: ErrorCode, message: string, extra?: Record<string, unknown>) {

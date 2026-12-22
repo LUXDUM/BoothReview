@@ -1,20 +1,23 @@
-import type {
-  AuthorBlockRecord,
-  ReviewRecord,
-  ReviewRepository,
-  ReviewStatus,
-} from "../src/lib/repo.js";
+import {
+  LEGACY_AUTHOR,
+  type AuthorBlockRecord,
+  type ReviewRecord,
+  type ReviewRepository,
+  type ReviewStatus,
+  type UserRecord,
+} from "../../src/lib/repo.js";
 
 /**
  * tests 用のインメモリ実装。
- * Drizzle 実装と同じセマンティクス (upsert・所有権・論理削除・通報の重複) を再現する。
+ * Drizzle 実装と同じセマンティクス (upsert・所有権・論理削除・通報の重複・認証) を再現する。
  */
 
 type Row = {
   id: number;
   itemId: number;
   shop: string | null;
-  authorHash: string;
+  userId: number | null;
+  authorHash: string | null;
   rating: number;
   body: string;
   status: ReviewStatus;
@@ -25,38 +28,165 @@ type Row = {
 
 export type MemoryDb = {
   reviews: Row[];
-  reports: Array<{ id: number; reviewId: number; reporterHash: string; createdAt: Date }>;
-  blocks: Array<{ authorHash: string; reason: string | null; createdAt: Date }>;
+  reports: Array<{
+    id: number;
+    reviewId: number;
+    reporterUserId: number | null;
+    reporterHash: string | null;
+    createdAt: Date;
+  }>;
+  blocks: Array<{ userId: number | null; authorHash: string | null; reason: string | null; createdAt: Date }>;
+  users: UserRecord[];
+  sessions: Array<{ tokenHash: string; userId: number; expiresAt: Date }>;
+  oauthStates: Array<{
+    stateHash: string;
+    redirectUri: string;
+    extensionState: string;
+    expiresAt: Date;
+  }>;
+  loginCodes: Array<{ codeHash: string; userId: number; expiresAt: Date }>;
 };
 
-function clone(r: Row): ReviewRecord {
-  return {
-    id: r.id,
-    itemId: r.itemId,
-    authorHash: r.authorHash,
-    rating: r.rating,
-    body: r.body,
-    shop: r.shop ?? null,
-    status: r.status,
-    hiddenReason: r.hiddenReason,
-    createdAt: new Date(r.createdAt),
-    updatedAt: new Date(r.updatedAt),
-  };
-}
 export function createMemoryRepository(seed?: Partial<MemoryDb>): ReviewRepository {
-  const db: MemoryDb = { reviews: [], reports: [], blocks: [], ...seed };
+  const db: MemoryDb = {
+    reviews: [],
+    reports: [],
+    blocks: [],
+    users: [],
+    sessions: [],
+    oauthStates: [],
+    loginCodes: [],
+    ...seed,
+  };
   let nextReviewId = db.reviews.reduce((m, r) => Math.max(m, r.id), 0) + 1;
   let nextReportId = db.reports.reduce((m, r) => Math.max(m, r.id), 0) + 1;
+  let nextUserId = db.users.reduce((m, u) => Math.max(m, u.id), 0) + 1;
 
   const byId = (id: number) => db.reviews.find((r) => r.id === id);
+  const userById = (id: number | null) => db.users.find((u) => u.id === id);
+
+  function clone(r: Row): ReviewRecord {
+    const user = userById(r.userId);
+    return {
+      id: r.id,
+      itemId: r.itemId,
+      userId: r.userId,
+      authorHash: r.authorHash,
+      author: user
+        ? { displayName: user.displayName, username: user.username, avatarUrl: user.avatarUrl }
+        : { ...LEGACY_AUTHOR },
+      rating: r.rating,
+      body: r.body,
+      shop: r.shop ?? null,
+      status: r.status,
+      hiddenReason: r.hiddenReason,
+      createdAt: new Date(r.createdAt),
+      updatedAt: new Date(r.updatedAt),
+    };
+  }
+
+  const reportCount = (reviewId: number) =>
+    db.reports.filter((rep) => rep.reviewId === reviewId).length;
 
   return {
     async ping(): Promise<void> {},
 
+    // --- 認証 ---
+
+    async createOAuthState(input) {
+      db.oauthStates.push({ ...input });
+    },
+
+    async consumeOAuthState(stateHash) {
+      const i = db.oauthStates.findIndex((s) => s.stateHash === stateHash);
+      if (i < 0) return null;
+      const [row] = db.oauthStates.splice(i, 1);
+      if (!row || row.expiresAt.getTime() <= Date.now()) return null;
+      return { redirectUri: row.redirectUri, extensionState: row.extensionState };
+    },
+
+    async upsertUser(profile) {
+      const existing = db.users.find((u) => u.discordId === profile.discordId);
+      if (existing) {
+        existing.username = profile.username;
+        existing.displayName = profile.displayName;
+        existing.avatarUrl = profile.avatarUrl;
+        return { ...existing };
+      }
+      const user: UserRecord = { id: nextUserId++, ...profile };
+      db.users.push(user);
+      return { ...user };
+    },
+
+    async getUser(id) {
+      const user = userById(id);
+      return user ? { ...user } : null;
+    },
+
+    async createLoginCode(input) {
+      db.loginCodes.push({ ...input });
+    },
+
+    async consumeLoginCode(codeHash) {
+      const i = db.loginCodes.findIndex((c) => c.codeHash === codeHash);
+      if (i < 0) return null;
+      const [row] = db.loginCodes.splice(i, 1);
+      if (!row || row.expiresAt.getTime() <= Date.now()) return null;
+      return row.userId;
+    },
+
+    async createSession(input) {
+      db.sessions.push({ ...input });
+    },
+
+    async findSessionUser(tokenHash) {
+      const i = db.sessions.findIndex((s) => s.tokenHash === tokenHash);
+      if (i < 0) return null;
+      const session = db.sessions[i]!;
+      if (session.expiresAt.getTime() <= Date.now()) {
+        db.sessions.splice(i, 1);
+        return null;
+      }
+      const user = userById(session.userId);
+      if (!user) return null;
+      return { user: { ...user }, expiresAt: session.expiresAt };
+    },
+
+    async deleteSession(tokenHash) {
+      db.sessions = db.sessions.filter((s) => s.tokenHash !== tokenHash);
+    },
+
+    async getUserStats(userId) {
+      const published = db.reviews.filter(
+        (r) => r.userId === userId && r.status === "published",
+      );
+      return {
+        reviewCount: published.length,
+        averageRating:
+          published.length === 0
+            ? null
+            : Number(
+                (published.reduce((s, r) => s + r.rating, 0) / published.length).toFixed(2),
+              ),
+      };
+    },
+
+    async listUserReviews(userId, page, perPage) {
+      const mine = db.reviews
+        .filter((r) => r.userId === userId)
+        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || b.id - a.id);
+      return {
+        items: mine.slice((page - 1) * perPage, page * perPage).map(clone),
+        total: mine.length,
+      };
+    },
+
+    // --- レビュー ---
+
     async listPublishedReviews(itemId, page, perPage) {
       const published = db.reviews
         .filter((r) => r.itemId === itemId && r.status === "published")
-        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || b.id - a.id);
       return {
         items: published.slice((page - 1) * perPage, page * perPage).map(clone),
         total: published.length,
@@ -97,24 +227,21 @@ export function createMemoryRepository(seed?: Partial<MemoryDb>): ReviewReposito
     async listShopReviews(shop, page, perPage) {
       const published = db.reviews
         .filter((r) => r.shop === shop && r.status === "published")
-        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || b.id - a.id);
       return {
         items: published.slice((page - 1) * perPage, page * perPage).map(clone),
         total: published.length,
       };
     },
 
-    async findReviewByAuthor(itemId, authorHashHex) {
-      const row = db.reviews.find(
-        (r) => r.itemId === itemId && r.authorHash === authorHashHex,
-      );
+    async findReviewByUser(itemId, userId) {
+      const row = db.reviews.find((r) => r.itemId === itemId && r.userId === userId);
       return row ? clone(row) : null;
     },
 
     async upsertReview(input) {
       const existing = db.reviews.find(
-        (r) =>
-          r.itemId === input.itemId && r.authorHash === input.authorHashHex,
+        (r) => r.itemId === input.itemId && r.userId === input.userId,
       );
       const now = new Date();
       if (existing) {
@@ -133,7 +260,8 @@ export function createMemoryRepository(seed?: Partial<MemoryDb>): ReviewReposito
         id: nextReviewId++,
         itemId: input.itemId,
         shop: input.shop ?? null,
-        authorHash: input.authorHashHex,
+        userId: input.userId,
+        authorHash: null,
         rating: input.rating,
         body: input.body,
         status: "published",
@@ -150,12 +278,10 @@ export function createMemoryRepository(seed?: Partial<MemoryDb>): ReviewReposito
       return row ? clone(row) : null;
     },
 
-    async updateOwnReview(id, authorHashHex, patch) {
+    async updateOwnReview(id, userId, patch) {
       const row = byId(id);
       if (!row) return { found: false, owned: false, review: null };
-      if (row.authorHash !== authorHashHex) {
-        return { found: true, owned: false, review: null };
-      }
+      if (row.userId !== userId) return { found: true, owned: false, review: null };
       if (patch.rating !== undefined) row.rating = patch.rating;
       if (patch.body !== undefined) row.body = patch.body;
       if (patch.shop !== undefined) row.shop = patch.shop;
@@ -163,31 +289,32 @@ export function createMemoryRepository(seed?: Partial<MemoryDb>): ReviewReposito
       return { found: true, owned: true, review: clone(row) };
     },
 
-    async deleteOwnReview(id, authorHashHex) {
+    async deleteOwnReview(id, userId) {
       const row = byId(id);
       if (!row) return { found: false, owned: false };
-      if (row.authorHash !== authorHashHex) return { found: true, owned: false };
+      if (row.userId !== userId) return { found: true, owned: false };
       row.status = "deleted";
       row.updatedAt = new Date();
       return { found: true, owned: true };
     },
 
-    async addReport(reviewId, reporterHashHex) {
+    async addReport(reviewId, reporterUserId) {
       const dup = db.reports.find(
-        (r) => r.reviewId === reviewId && r.reporterHash === reporterHashHex,
+        (r) => r.reviewId === reviewId && r.reporterUserId === reporterUserId,
       );
       if (dup) return { added: false };
       db.reports.push({
         id: nextReportId++,
         reviewId,
-        reporterHash: reporterHashHex,
+        reporterUserId,
+        reporterHash: null,
         createdAt: new Date(),
       });
       return { added: true };
     },
 
     async countReports(reviewId) {
-      return db.reports.filter((r) => r.reviewId === reviewId).length;
+      return reportCount(reviewId);
     },
 
     async setStatus(reviewId, status, hiddenReason) {
@@ -199,34 +326,38 @@ export function createMemoryRepository(seed?: Partial<MemoryDb>): ReviewReposito
       return true;
     },
 
-    async adminListReviews({ status, itemId, query, authorHashHex, order, page, perPage }) {
+    async adminListReviews({ status, itemId, query, authorQuery, order, page, perPage }) {
       const filtered = db.reviews
-        .filter(
-          (r) =>
-            (status === undefined || r.status === status) &&
-            (itemId === undefined || r.itemId === itemId) &&
-            (query === undefined ||
-              query === "" ||
-              r.body.toLowerCase().includes(query.toLowerCase())) &&
-            (authorHashHex === undefined || r.authorHash === authorHashHex),
-        )
+        .filter((r) => {
+          if (status !== undefined && r.status !== status) return false;
+          if (itemId !== undefined && r.itemId !== itemId) return false;
+          if (
+            query !== undefined &&
+            query !== "" &&
+            !r.body.toLowerCase().includes(query.toLowerCase())
+          )
+            return false;
+          if (authorQuery !== undefined && authorQuery !== "") {
+            const user = userById(r.userId);
+            if (!user) return false;
+            const q = authorQuery.toLowerCase();
+            const hit = [user.username, user.displayName, user.discordId].some((v) =>
+              v.toLowerCase().includes(q),
+            );
+            if (!hit) return false;
+          }
+          return true;
+        })
         .sort((a, b) => {
           if (order === "reports") {
-            return (
-              db.reports.filter((rep) => rep.reviewId === b.id).length -
-                db.reports.filter((rep) => rep.reviewId === a.id).length ||
-              b.id - a.id
-            );
+            return reportCount(b.id) - reportCount(a.id) || b.id - a.id;
           }
-          return b.createdAt.getTime() - a.createdAt.getTime();
+          return b.createdAt.getTime() - a.createdAt.getTime() || b.id - a.id;
         });
       return {
         items: filtered
           .slice((page - 1) * perPage, page * perPage)
-          .map((r) => ({
-            ...clone(r),
-            reportCount: db.reports.filter((rep) => rep.reviewId === r.id).length,
-          })),
+          .map((r) => ({ ...clone(r), reportCount: reportCount(r.id) })),
         total: filtered.length,
       };
     },
@@ -244,17 +375,13 @@ export function createMemoryRepository(seed?: Partial<MemoryDb>): ReviewReposito
       }
       const avgRating = published.length > 0 ? ratingSum / published.length : null;
 
-      const reportTotal = db.reports.length;
       const topReported = db.reviews
-        .map((r) => ({
-          ...clone(r),
-          reportCount: db.reports.filter((rep) => rep.reviewId === r.id).length,
-        }))
+        .map((r) => ({ ...clone(r), reportCount: reportCount(r.id) }))
         .filter((r) => r.reportCount > 0)
         .sort((a, b) => b.reportCount - a.reportCount || b.id - a.id)
         .slice(0, 10);
 
-      // 直近30日の日次投稿数 (ローカル日付の UTC 文字列でゼロ埋め)
+      // 直近30日の日次投稿数 (UTC 日付でゼロ埋め)
       const trend: Array<{ day: string; count: number }> = [];
       const dayKey = (d: Date): string => d.toISOString().slice(0, 10);
       const today = new Date();
@@ -272,12 +399,11 @@ export function createMemoryRepository(seed?: Partial<MemoryDb>): ReviewReposito
         .sort((a, b) => b.count - a.count || b.itemId - a.itemId)
         .slice(0, 10);
 
-      // DB 実装の深揗ディスク容量はこちらでは取得できないため null 固定
       return {
         counts,
         avgRating,
         ratingDistribution,
-        reportTotal,
+        reportTotal: db.reports.length,
         topReported,
         trend,
         topItems,
@@ -291,11 +417,19 @@ export function createMemoryRepository(seed?: Partial<MemoryDb>): ReviewReposito
         .slice()
         .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
         .map((b) => {
+          const user = userById(b.userId);
           const sample = db.reviews
-            .filter((r) => r.authorHash === b.authorHash)
+            .filter((r) => r.userId !== null && r.userId === b.userId)
             .sort((a, b2) => a.id - b2.id)[0];
           return {
-            authorHash: b.authorHash,
+            userId: b.userId,
+            author: user
+              ? {
+                  displayName: user.displayName,
+                  username: user.username,
+                  avatarUrl: user.avatarUrl,
+                }
+              : { ...LEGACY_AUTHOR },
             reason: b.reason,
             createdAt: new Date(b.createdAt),
             sampleReviewId: sample ? sample.id : null,
@@ -303,20 +437,20 @@ export function createMemoryRepository(seed?: Partial<MemoryDb>): ReviewReposito
         });
     },
 
-    async isAuthorBlocked(authorHashHex) {
-      return db.blocks.some((b) => b.authorHash === authorHashHex);
+    async isUserBlocked(userId) {
+      return db.blocks.some((b) => b.userId === userId);
     },
 
-    async blockAuthor(authorHashHex, reason) {
-      const existing = db.blocks.find((b) => b.authorHash === authorHashHex);
+    async blockUser(userId, reason) {
+      const existing = db.blocks.find((b) => b.userId === userId);
       if (existing) return false;
-      db.blocks.push({ authorHash: authorHashHex, reason, createdAt: new Date() });
+      db.blocks.push({ userId, authorHash: null, reason, createdAt: new Date() });
       return true;
     },
 
-    async unblockAuthor(authorHashHex) {
+    async unblockUser(userId) {
       const before = db.blocks.length;
-      db.blocks = db.blocks.filter((b) => b.authorHash !== authorHashHex);
+      db.blocks = db.blocks.filter((b) => b.userId !== userId);
       return db.blocks.length < before;
     },
   };

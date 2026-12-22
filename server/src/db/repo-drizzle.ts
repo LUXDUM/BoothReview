@@ -1,25 +1,42 @@
-import { and, avg, count, desc, eq, ilike, inArray, sql } from "drizzle-orm";
+import { and, avg, count, desc, eq, ilike, inArray, or, sql } from "drizzle-orm";
 import { NodePgDatabase } from "drizzle-orm/node-postgres";
-import { authorBlocks, reports, reviewStats, reviews } from "./schema.js";
-import type {
-  AuthorBlockRecord,
-  ReviewRecord,
-  ReviewRepository,
-  ReviewStatus,
-  Summary,
+import {
+  authorBlocks,
+  loginCodes,
+  oauthStates,
+  reports,
+  reviewStats,
+  reviews,
+  sessions,
+  users,
+} from "./schema.js";
+import {
+  LEGACY_AUTHOR,
+  type AuthorBlockRecord,
+  type ReviewRecord,
+  type ReviewRepository,
+  type ReviewStatus,
+  type Summary,
+  type UserRecord,
 } from "../lib/repo.js";
 type Db = NodePgDatabase<Record<string, never>>;
 
+/** reviews + 作者(users) の結合行 */
 type Row = {
   id: number;
   itemId: number;
-  authorHash: string;
+  shop: string | null;
+  userId: number | null;
+  authorHash: string | null;
   rating: number;
   body: string;
   status: string;
   hiddenReason: string | null;
   createdAt: Date;
   updatedAt: Date;
+  authorUsername: string | null;
+  authorDisplayName: string | null;
+  authorAvatarUrl: string | null;
 };
 
 function toRecord(row: Row | undefined | null): ReviewRecord | null {
@@ -27,13 +44,39 @@ function toRecord(row: Row | undefined | null): ReviewRecord | null {
   return {
     id: Number(row.id),
     itemId: Number(row.itemId),
+    userId: row.userId === null ? null : Number(row.userId),
     authorHash: row.authorHash,
+    author:
+      row.userId === null
+        ? { ...LEGACY_AUTHOR }
+        : {
+            displayName: row.authorDisplayName ?? row.authorUsername ?? "ユーザー",
+            username: row.authorUsername,
+            avatarUrl: row.authorAvatarUrl,
+          },
     rating: row.rating,
     body: row.body,
+    shop: row.shop ?? null,
     status: row.status as ReviewStatus,
     hiddenReason: row.hiddenReason,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
+  };
+}
+
+function toUser(row: {
+  id: number;
+  discordId: string;
+  username: string;
+  displayName: string;
+  avatarUrl: string | null;
+}): UserRecord {
+  return {
+    id: Number(row.id),
+    discordId: row.discordId,
+    username: row.username,
+    displayName: row.displayName,
+    avatarUrl: row.avatarUrl,
   };
 }
 
@@ -45,24 +88,159 @@ function escapeLike(input: string): string {
 }
 
 export function createDrizzleRepository(db: Db): ReviewRepository {
-  return {
+  /** 作者情報を付けたレビュー取得の土台 */
+  function selectReviews() {
+    return db
+      .select({
+        id: reviews.id,
+        itemId: reviews.itemId,
+        shop: reviews.shop,
+        userId: reviews.userId,
+        authorHash: reviews.authorHash,
+        rating: reviews.rating,
+        body: reviews.body,
+        status: reviews.status,
+        hiddenReason: reviews.hiddenReason,
+        createdAt: reviews.createdAt,
+        updatedAt: reviews.updatedAt,
+        authorUsername: users.username,
+        authorDisplayName: users.displayName,
+        authorAvatarUrl: users.avatarUrl,
+      })
+      .from(reviews)
+      .leftJoin(users, eq(reviews.userId, users.id));
+  }
+
+  const repo: ReviewRepository = {
     async ping(): Promise<void> {
       await db.execute(sql`SELECT 1`);
     },
 
-    async listPublishedReviews(itemId, page, perPage) {
-      const where = and(eq(reviews.itemId, itemId), eq(reviews.status, "published"));
+    // --- 認証 ---
+
+    async createOAuthState(input) {
+      await db.insert(oauthStates).values(input);
+    },
+
+    async consumeOAuthState(stateHash) {
+      const deleted = await db
+        .delete(oauthStates)
+        .where(eq(oauthStates.stateHash, stateHash))
+        .returning();
+      const row = deleted[0];
+      if (!row || row.expiresAt.getTime() <= Date.now()) return null;
+      return { redirectUri: row.redirectUri, extensionState: row.extensionState };
+    },
+
+    async upsertUser(profile) {
+      const now = new Date();
       const rows = await db
-        .select()
+        .insert(users)
+        .values({ ...profile, lastLoginAt: now })
+        .onConflictDoUpdate({
+          target: users.discordId,
+          set: {
+            username: profile.username,
+            displayName: profile.displayName,
+            avatarUrl: profile.avatarUrl,
+            updatedAt: now,
+            lastLoginAt: now,
+          },
+        })
+        .returning();
+      return toUser(rows[0]!);
+    },
+
+    async getUser(id) {
+      const rows = await db.select().from(users).where(eq(users.id, id)).limit(1);
+      return rows[0] ? toUser(rows[0]) : null;
+    },
+
+    async createLoginCode(input) {
+      await db.insert(loginCodes).values(input);
+    },
+
+    async consumeLoginCode(codeHash) {
+      const deleted = await db
+        .delete(loginCodes)
+        .where(eq(loginCodes.codeHash, codeHash))
+        .returning();
+      const row = deleted[0];
+      if (!row || row.expiresAt.getTime() <= Date.now()) return null;
+      return Number(row.userId);
+    },
+
+    async createSession(input) {
+      await db.insert(sessions).values(input);
+    },
+
+    async findSessionUser(tokenHash) {
+      const rows = await db
+        .select({
+          expiresAt: sessions.expiresAt,
+          id: users.id,
+          discordId: users.discordId,
+          username: users.username,
+          displayName: users.displayName,
+          avatarUrl: users.avatarUrl,
+        })
+        .from(sessions)
+        .innerJoin(users, eq(sessions.userId, users.id))
+        .where(eq(sessions.tokenHash, tokenHash))
+        .limit(1);
+      const row = rows[0];
+      if (!row) return null;
+      if (row.expiresAt.getTime() <= Date.now()) {
+        await db.delete(sessions).where(eq(sessions.tokenHash, tokenHash));
+        return null;
+      }
+      return { user: toUser(row), expiresAt: row.expiresAt };
+    },
+
+    async deleteSession(tokenHash) {
+      await db.delete(sessions).where(eq(sessions.tokenHash, tokenHash));
+    },
+
+    async getUserStats(userId) {
+      const rows = await db
+        .select({ reviewCount: count(), avgRating: avg(reviews.rating) })
         .from(reviews)
+        .where(and(eq(reviews.userId, userId), eq(reviews.status, "published")));
+      const row = rows[0];
+      const reviewCount = Number(row?.reviewCount ?? 0);
+      return {
+        reviewCount,
+        averageRating:
+          reviewCount === 0 || row?.avgRating === null || row?.avgRating === undefined
+            ? null
+            : Number(Number(row.avgRating).toFixed(2)),
+      };
+    },
+
+    async listUserReviews(userId, page, perPage) {
+      const where = eq(reviews.userId, userId);
+      const rows = await selectReviews()
         .where(where)
         .orderBy(desc(reviews.createdAt), desc(reviews.id))
         .limit(perPage)
         .offset((page - 1) * perPage);
-      const totalRows = await db
-        .select({ total: count() })
-        .from(reviews)
-        .where(where);
+      const totalRows = await db.select({ total: count() }).from(reviews).where(where);
+      return {
+        items: rows.map((r) => toRecord(r)!),
+        total: Number(totalRows[0]?.total ?? 0),
+      };
+    },
+
+    // --- レビュー ---
+
+    async listPublishedReviews(itemId, page, perPage) {
+      const where = and(eq(reviews.itemId, itemId), eq(reviews.status, "published"));
+      const rows = await selectReviews()
+        .where(where)
+        .orderBy(desc(reviews.createdAt), desc(reviews.id))
+        .limit(perPage)
+        .offset((page - 1) * perPage);
+      const totalRows = await db.select({ total: count() }).from(reviews).where(where);
       return {
         items: rows.map((r) => toRecord(r)!),
         total: Number(totalRows[0]?.total ?? 0),
@@ -105,9 +283,7 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
 
     async listShopReviews(shop, page, perPage) {
       const where = and(eq(reviews.shop, shop), eq(reviews.status, "published"));
-      const rows = await db
-        .select()
-        .from(reviews)
+      const rows = await selectReviews()
         .where(where)
         .orderBy(desc(reviews.createdAt), desc(reviews.id))
         .limit(perPage)
@@ -119,23 +295,21 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
       };
     },
 
-    async findReviewByAuthor(itemId, authorHashHex) {
-      const rows = await db
-        .select()
-        .from(reviews)
-        .where(and(eq(reviews.itemId, itemId), eq(reviews.authorHash, authorHashHex)))
+    async findReviewByUser(itemId, userId) {
+      const rows = await selectReviews()
+        .where(and(eq(reviews.itemId, itemId), eq(reviews.userId, userId)))
         .limit(1);
       return toRecord(rows[0]);
     },
 
-    async upsertReview({ itemId, authorHashHex, rating, body, shop }) {
+    async upsertReview({ itemId, userId, rating, body, shop }) {
       // 更新/新規どちらかを返すため、まず既存を探す (レース時は後段で仕上げる)
-      const existing = await this.findReviewByAuthor(itemId, authorHashHex);
+      const existing = await repo.findReviewByUser(itemId, userId);
       if (existing) {
         // ユーザー自身の削除 (deleted) からの再投稿は「新規投稿」として復活させる。
-        // 管理者/通報による hidden は報告スパム対策のため復活させない (仕様 5.2)。
+        // 管理者/通報による hidden は復活させない。
         const revive = existing.status === "deleted";
-        const updated = await db
+        await db
           .update(reviews)
           .set({
             rating,
@@ -145,23 +319,22 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
             // ショップは指定があったときだけ更新 (旧データの紐付けを消さない)
             ...(shop !== undefined ? { shop } : {}),
           })
-          .where(eq(reviews.id, existing.id))
-          .returning();
-        return { review: toRecord(updated[0])!, created: false };
+          .where(eq(reviews.id, existing.id));
+        return { review: (await repo.getReview(existing.id))!, created: false };
       }
       try {
         const inserted = await db
           .insert(reviews)
-          .values({ itemId, authorHash: authorHashHex, rating, body, ...(shop !== undefined ? { shop } : {}) })
-          .returning();
-        return { review: toRecord(inserted[0])!, created: true };
+          .values({ itemId, userId, rating, body, ...(shop !== undefined ? { shop } : {}) })
+          .returning({ id: reviews.id });
+        return { review: (await repo.getReview(inserted[0]!.id))!, created: true };
       } catch (e) {
-        // UNIQUE(item_id, author_hash) の競合: 同一匿名IDの同時投稿 → 更新に寄せる
+        // 部分ユニーク (item_id, user_id) の競合: 同一ユーザーの同時投稿 → 更新に寄せる
         if (isUniqueViolation(e)) {
-          const again = await this.findReviewByAuthor(itemId, authorHashHex);
+          const again = await repo.findReviewByUser(itemId, userId);
           if (again) {
             const reviveAgain = again.status === "deleted";
-            const updated = await db
+            await db
               .update(reviews)
               .set({
                 rating,
@@ -170,9 +343,8 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
                 ...(reviveAgain ? { status: "published" as const, hiddenReason: null } : {}),
                 ...(shop !== undefined ? { shop } : {}),
               })
-              .where(eq(reviews.id, again.id))
-              .returning();
-            return { review: toRecord(updated[0])!, created: false };
+              .where(eq(reviews.id, again.id));
+            return { review: (await repo.getReview(again.id))!, created: false };
           }
         }
         throw e;
@@ -180,37 +352,28 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
     },
 
     async getReview(id) {
-      const rows = await db.select().from(reviews).where(eq(reviews.id, id)).limit(1);
+      const rows = await selectReviews().where(eq(reviews.id, id)).limit(1);
       return toRecord(rows[0]);
     },
 
-    async updateOwnReview(id, authorHashHex, patch) {
-      const rows = await db.select().from(reviews).where(eq(reviews.id, id)).limit(1);
-      const row = rows[0];
-      const review = toRecord(row);
+    async updateOwnReview(id, userId, patch) {
+      const review = await repo.getReview(id);
       if (!review) return { found: false, owned: false, review: null };
-      if (row && row.authorHash !== authorHashHex) {
-        return { found: true, owned: false, review: null };
-      }
+      if (review.userId !== userId) return { found: true, owned: false, review: null };
       const set: { rating?: number; body?: string; shop?: string; updatedAt: Date } = {
         updatedAt: new Date(),
       };
       if (patch.rating !== undefined) set.rating = patch.rating;
       if (patch.body !== undefined) set.body = patch.body;
       if (patch.shop !== undefined) set.shop = patch.shop;
-      const updated = await db
-        .update(reviews)
-        .set(set)
-        .where(eq(reviews.id, id))
-        .returning();
-      return { found: true, owned: true, review: toRecord(updated[0]) };
+      await db.update(reviews).set(set).where(eq(reviews.id, id));
+      return { found: true, owned: true, review: await repo.getReview(id) };
     },
 
-    async deleteOwnReview(id, authorHashHex) {
-      const rows = await db.select().from(reviews).where(eq(reviews.id, id)).limit(1);
-      const row = rows[0];
-      if (!row) return { found: false, owned: false };
-      if (row.authorHash !== authorHashHex) return { found: true, owned: false };
+    async deleteOwnReview(id, userId) {
+      const review = await repo.getReview(id);
+      if (!review) return { found: false, owned: false };
+      if (review.userId !== userId) return { found: true, owned: false };
       await db
         .update(reviews)
         .set({ status: "deleted", updatedAt: new Date() })
@@ -218,10 +381,10 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
       return { found: true, owned: true };
     },
 
-    async addReport(reviewId, reporterHashHex) {
+    async addReport(reviewId, reporterUserId) {
       const inserted = await db
         .insert(reports)
-        .values({ reviewId, reporterHash: reporterHashHex })
+        .values({ reviewId, reporterUserId })
         .onConflictDoNothing()
         .returning({ id: reports.id });
       return { added: inserted.length > 0 };
@@ -244,29 +407,43 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
       return updated.length > 0;
     },
 
-    async adminListReviews({ status, itemId, query, authorHashHex, order, page, perPage }) {
+    async adminListReviews({ status, itemId, query, authorQuery, order, page, perPage }) {
       const conds = [];
       if (status) conds.push(eq(reviews.status, status));
       if (itemId !== undefined) conds.push(eq(reviews.itemId, itemId));
       if (query) conds.push(ilike(reviews.body, `%${escapeLike(query)}%`));
-      if (authorHashHex) conds.push(eq(reviews.authorHash, authorHashHex));
+      if (authorQuery) {
+        const like = `%${escapeLike(authorQuery)}%`;
+        conds.push(
+          or(
+            ilike(users.username, like),
+            ilike(users.displayName, like),
+            ilike(users.discordId, like),
+          ),
+        );
+      }
       const where = conds.length > 0 ? and(...conds) : undefined;
 
       const rows = await db
         .select({
           id: reviews.id,
           itemId: reviews.itemId,
+          shop: reviews.shop,
+          userId: reviews.userId,
           authorHash: reviews.authorHash,
           rating: reviews.rating,
           body: reviews.body,
-          shop: reviews.shop,
           status: reviews.status,
           hiddenReason: reviews.hiddenReason,
           createdAt: reviews.createdAt,
           updatedAt: reviews.updatedAt,
+          authorUsername: users.username,
+          authorDisplayName: users.displayName,
+          authorAvatarUrl: users.avatarUrl,
           reportCount: REPORT_COUNT_SQL,
         })
         .from(reviews)
+        .leftJoin(users, eq(reviews.userId, users.id))
         .where(where)
         .orderBy(
           ...(order === "reports"
@@ -275,7 +452,11 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
         )
         .limit(perPage)
         .offset((page - 1) * perPage);
-      const totalRows = await db.select({ total: count() }).from(reviews).where(where);
+      const totalRows = await db
+        .select({ total: count() })
+        .from(reviews)
+        .leftJoin(users, eq(reviews.userId, users.id))
+        .where(where);
       return {
         items: rows.map((r) => ({
           ...toRecord(r)!,
@@ -303,9 +484,10 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
         .select({ avgRating: avg(reviews.rating) })
         .from(reviews)
         .where(eq(reviews.status, "published"));
-      const avgRating = avgRows[0]?.avgRating === undefined || avgRows[0] === undefined
-        ? null
-        : Number(avgRows[0].avgRating);
+      const avgRating =
+        avgRows[0]?.avgRating === null || avgRows[0]?.avgRating === undefined
+          ? null
+          : Number(avgRows[0].avgRating);
       const distRows = await db
         .select({ rating: reviews.rating, count: count() })
         .from(reviews)
@@ -324,6 +506,8 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
         .select({
           id: reviews.id,
           itemId: reviews.itemId,
+          shop: reviews.shop,
+          userId: reviews.userId,
           authorHash: reviews.authorHash,
           rating: reviews.rating,
           body: reviews.body,
@@ -331,9 +515,13 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
           hiddenReason: reviews.hiddenReason,
           createdAt: reviews.createdAt,
           updatedAt: reviews.updatedAt,
+          authorUsername: users.username,
+          authorDisplayName: users.displayName,
+          authorAvatarUrl: users.avatarUrl,
           reportCount: REPORT_COUNT_SQL,
         })
         .from(reviews)
+        .leftJoin(users, eq(reviews.userId, users.id))
         .orderBy(sql`${REPORT_COUNT_SQL} desc`, desc(reviews.id))
         .limit(10);
       const topReported = topRows
@@ -383,7 +571,7 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
         const tRows = await db.execute(
           sql`SELECT c.relname AS table, pg_total_relation_size(c.oid)::bigint AS bytes
               FROM pg_class c
-              WHERE c.relname IN ('reviews', 'reports', 'review_stats') AND c.relkind = 'r'`,
+              WHERE c.relname IN ('reviews', 'reports', 'review_stats', 'users', 'sessions') AND c.relkind = 'r'`,
         );
         tableSizes = (tRows.rows as Array<{ table: string; bytes: string | number }>).map((r) => ({
           table: String(r.table),
@@ -405,54 +593,71 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
         tableSizes,
       };
     },
+
     async listAuthorBlocks(): Promise<AuthorBlockRecord[]> {
       const rows = await db
         .select({
-          authorHash: authorBlocks.authorHash,
+          userId: authorBlocks.userId,
           reason: authorBlocks.reason,
           createdAt: authorBlocks.createdAt,
-          // BAN解除の参照用に、この匿名IDのレビュー1件 (最古) の ID を添える。
+          authorUsername: users.username,
+          authorDisplayName: users.displayName,
+          authorAvatarUrl: users.avatarUrl,
+          // BAN解除の参照用に、このユーザーのレビュー1件 (最古) の ID を添える。
           // 注意: sql テンプレート内の列補間はテーブル名が失われるため、相関は生テーブル名で書く
           sampleReviewId: sql<number | null>`(
-            SELECT MIN(r.id) FROM reviews r WHERE r.author_hash = author_blocks.author_hash
+            SELECT MIN(r.id) FROM reviews r WHERE r.user_id = author_blocks.user_id
           )`,
         })
         .from(authorBlocks)
+        .leftJoin(users, eq(authorBlocks.userId, users.id))
         .orderBy(desc(authorBlocks.createdAt));
       return rows.map((r) => ({
-        authorHash: r.authorHash,
+        userId: r.userId === null ? null : Number(r.userId),
+        author:
+          r.userId === null
+            ? { ...LEGACY_AUTHOR }
+            : {
+                displayName: r.authorDisplayName ?? r.authorUsername ?? "ユーザー",
+                username: r.authorUsername,
+                avatarUrl: r.authorAvatarUrl,
+              },
         reason: r.reason,
         createdAt: r.createdAt,
-        sampleReviewId: r.sampleReviewId === null || r.sampleReviewId === undefined ? null : Number(r.sampleReviewId),
+        sampleReviewId:
+          r.sampleReviewId === null || r.sampleReviewId === undefined
+            ? null
+            : Number(r.sampleReviewId),
       }));
     },
 
-    async isAuthorBlocked(authorHashHex) {
+    async isUserBlocked(userId) {
       const rows = await db
-        .select({ x: authorBlocks.authorHash })
+        .select({ x: authorBlocks.id })
         .from(authorBlocks)
-        .where(eq(authorBlocks.authorHash, authorHashHex))
+        .where(eq(authorBlocks.userId, userId))
         .limit(1);
       return rows.length > 0;
     },
 
-    async blockAuthor(authorHashHex, reason) {
+    async blockUser(userId, reason) {
       const inserted = await db
         .insert(authorBlocks)
-        .values({ authorHash: authorHashHex, reason })
+        .values({ userId, reason })
         .onConflictDoNothing()
-        .returning({ authorHash: authorBlocks.authorHash });
+        .returning({ id: authorBlocks.id });
       return inserted.length > 0;
     },
 
-    async unblockAuthor(authorHashHex) {
+    async unblockUser(userId) {
       const deleted = await db
         .delete(authorBlocks)
-        .where(eq(authorBlocks.authorHash, authorHashHex))
-        .returning({ authorHash: authorBlocks.authorHash });
+        .where(eq(authorBlocks.userId, userId))
+        .returning({ id: authorBlocks.id });
       return deleted.length > 0;
     },
   };
+  return repo;
 }
 
 function isUniqueViolation(e: unknown): boolean {

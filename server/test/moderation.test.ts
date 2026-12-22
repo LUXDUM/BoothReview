@@ -12,10 +12,12 @@ import { AppError, Errors } from "../src/lib/errors.js";
 import { createMemoryRepository } from "./helpers/memory-repo.js";
 import { createRateLimiter } from "../src/lib/rate-limit.js";
 import { silentLogger } from "./helpers/logger.js";
+import { loginAs } from "./helpers/auth.js";
 
-const A = "c9bf9e57-1685-4c89-bafb-ffb5c70f1f2d";
-const B = "f81d4fae-7dec-11d0-a765-00a0c91e6bf6";
-const D = "6ba7b810-9dad-11d1-80b4-00c04fd430c8";
+// ログイン済みユーザーのヘッダ (makeApp で差し替える)
+let A: Record<string, string> = {};
+let B: Record<string, string> = {};
+let D: Record<string, string> = {};
 const ADMIN = "unit-test-admin-token-0123456789";
 
 describe("moderation: assertBodyAllowed", () => {
@@ -103,22 +105,21 @@ type App = ReturnType<typeof createApp>;
 let clockMs = 0;
 const guard = createRepostGuard(() => clockMs);
 
-function makeApp(rateOverrides: Record<string, string> = {}): {
+async function makeApp(rateOverrides: Record<string, string> = {}): Promise<{
   app: App;
   repo: ReturnType<typeof createMemoryRepository>;
   limiter: ReturnType<typeof createRateLimiter>;
-} {
+}> {
   const repo = createMemoryRepository();
   const limiter = createRateLimiter();
   const config = parseConfig({
     NODE_ENV: "test",
     DATABASE_URL: "postgres://localhost:5432/test",
-    PEPPER: "unit-test-pepper-0123456789",
     ADMIN_TOKEN: ADMIN,
     MIN_BODY_LEN: "10",
     REPORT_AUTOHIDE_THRESHOLD: "3",
     RATE_LIMIT_POST_PER_IP_PER_HOUR: "100",
-    RATE_LIMIT_POST_PER_ANON_PER_HOUR: "100",
+    RATE_LIMIT_POST_PER_USER_PER_HOUR: "100",
     RATE_LIMIT_POST_PER_IP_PER_5MIN: "2",
     RATE_LIMIT_LIST_PER_IP_PER_MINUTE: "50",
     RATE_LIMIT_REPORT_PER_IP_PER_HOUR: "100",
@@ -131,14 +132,17 @@ function makeApp(rateOverrides: Record<string, string> = {}): {
     logger: silentLogger,
     repostGuard: guard,
   };
+  A = (await loginAs(repo, "1001", "alice")).headers;
+  B = (await loginAs(repo, "1002", "bob")).headers;
+  D = (await loginAs(repo, "1004", "dave")).headers;
   return { app: createApp(deps), repo, limiter };
 }
 
-function postReview(app: App, itemId: number, body: string, anonId = A) {
+function postReview(app: App, itemId: number, body: string, headers = A) {
   return app.request(`/v1/items/${itemId}/reviews`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ rating: 5, body, anonId }),
+    headers: { "content-type": "application/json", ...headers },
+    body: JSON.stringify({ rating: 5, body }),
   });
 }
 
@@ -146,8 +150,8 @@ describe("routes: author ban", () => {
   let app: App;
   let limiter: ReturnType<typeof createRateLimiter>;
 
-  beforeAll(() => {
-    ({ app, limiter } = makeApp());
+  beforeAll(async () => {
+    ({ app, limiter } = await makeApp());
   });
 
   beforeEach(() => {
@@ -156,7 +160,7 @@ describe("routes: author ban", () => {
     limiter.reset();
   });
 
-  it("admin can ban and unban an author via a review id, without leaking the full hash", async () => {
+  it("admin can ban and unban a user via a review id, showing the Discord name", async () => {
     const created = await postReview(app, 100, "まずまずの商品でした");
     expect(created.status).toBe(201);
     const review = (await created.json()) as { review: { id: number } };
@@ -170,10 +174,10 @@ describe("routes: author ban", () => {
     expect(ban.status).toBe(200);
     const banData = (await ban.json()) as {
       created: boolean;
-      block: { author: string; reviewId: number };
+      block: { author: { username: string }; reviewId: number };
     };
     expect(banData.created).toBe(true);
-    expect(banData.block.author).toMatch(/^[0-9a-f]{8}$/);
+    expect(banData.block.author.username).toBe("alice");
     expect(banData.block.reviewId).toBe(review.review.id);
 
     // 一覧にもフルハッシュは出ない
@@ -182,10 +186,10 @@ describe("routes: author ban", () => {
     });
     const listData = (await list.json()) as {
       total: number;
-      blocks: Array<{ author: string; sampleReviewId: number; reason: string }>;
+      blocks: Array<{ author: { username: string }; sampleReviewId: number; reason: string }>;
     };
     expect(listData.total).toBe(1);
-    expect(listData.blocks[0].author).toMatch(/^[0-9a-f]{8}$/);
+    expect(listData.blocks[0].author.username).toBe("alice");
     expect(listData.blocks[0].sampleReviewId).toBe(review.review.id);
     expect(listData.blocks[0].reason).toBe(`review:${review.review.id}`);
 
@@ -225,7 +229,7 @@ describe("routes: author ban", () => {
     // 編集 → 403
     const patch = await app.request(`/v1/reviews/${review.review.id}`, {
       method: "PATCH",
-      headers: { "content-type": "application/json", "x-anon-id": A },
+      headers: { "content-type": "application/json", ...A },
       body: JSON.stringify({ rating: 3 }),
     });
     expect(patch.status).toBe(403);
@@ -235,21 +239,20 @@ describe("routes: author ban", () => {
     const otherReview = (await other.json()) as { review: { id: number } };
     const report = await app.request(`/v1/reviews/${otherReview.review.id}/report`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ anonId: A }),
+      headers: A,
     });
     expect(report.status).toBe(403);
 
     // 自分のレビューの削除は許可 (セルフクリーンアップ)
     const del = await app.request(`/v1/reviews/${review.review.id}`, {
       method: "DELETE",
-      headers: { "x-anon-id": A },
+      headers: A,
     });
     expect(del.status).toBe(200);
   });
 
   it("unbanned author can post again", async () => {
-    // 別の匿名ID D で検証 (A は前のテストでBANされたままのため)
+    // 別のユーザー D で検証 (A は前のテストでBANされたままのため)
     const created = await postReview(app, 400, "公平なレビューを書きました", D);
     const review = (await created.json()) as { review: { id: number } };
     expect(created.status).toBe(201);
@@ -276,9 +279,9 @@ describe("routes: spam filters", () => {
   let app: App;
   let limiter: ReturnType<typeof createRateLimiter>;
 
-  beforeAll(() => {
+  beforeAll(async () => {
     // バーストは別テストで検証するため、ここでは緩めておく
-    ({ app, limiter } = makeApp({ RATE_LIMIT_POST_PER_IP_PER_5MIN: "50" }));
+    ({ app, limiter } = await makeApp({ RATE_LIMIT_POST_PER_IP_PER_5MIN: "50" }));
   });
 
   beforeEach(() => {
@@ -320,8 +323,8 @@ describe("routes: burst rate (5 minutes)", () => {
   let app: App;
   let limiter: ReturnType<typeof createRateLimiter>;
 
-  beforeAll(() => {
-    ({ app, limiter } = makeApp());
+  beforeAll(async () => {
+    ({ app, limiter } = await makeApp());
   });
 
   beforeEach(() => {
@@ -342,7 +345,7 @@ describe("routes: burst rate (5 minutes)", () => {
   });
 
   it("still applies the hourly limit for new posts", async () => {
-    const { app: app2 } = makeApp({
+    const { app: app2 } = await makeApp({
       RATE_LIMIT_POST_PER_IP_PER_5MIN: "50",
       RATE_LIMIT_POST_PER_IP_PER_HOUR: "2",
     });

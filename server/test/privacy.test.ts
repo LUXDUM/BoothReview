@@ -11,7 +11,6 @@ beforeAll(() => {
   const config = parseConfig({
     NODE_ENV: "test",
     DATABASE_URL: "postgres://localhost:5432/test",
-    PEPPER: "unit-test-pepper-0123456789",
     ADMIN_TOKEN: "unit-test-admin-token-0123456789",
   });
   const deps: AppDeps = {
@@ -31,6 +30,7 @@ describe("GET /privacy", () => {
     const html = await res.text();
     expect(html).toContain("<title>BOOTHReview プライバシーポリシー</title>");
     expect(html).toContain("IPアドレス");
+    expect(html).toContain("Discord");
     // 外部スクリプト・トラッカー無し
     expect(html).not.toMatch(/<script/i);
     expect(html).not.toMatch(/https?:\/\/[^"]*track|analytics/i);

@@ -15,12 +15,17 @@ const envSchema = z.object({
       (s) => s.startsWith("postgres://") || s.startsWith("postgresql://"),
       { message: "DATABASE_URL must be a postgres:// URL" },
     ),
-  /**
-   * 匿名IDをハッシュ化するためのサーバー側秘密値 (pepper)。
-   * にもかかわらず匿名IDやそのハッシュはどのAPIレスポンスにも返さない。
-   */
-  PEPPER: z.string().min(16),
   ADMIN_TOKEN: z.string().min(16),
+  /**
+   * Discord OAuth (scope=identify)。未設定でもサーバーは起動し、
+   * ログイン開始時に 503 を返す (閲覧のみの運用が可能)。
+   */
+  DISCORD_CLIENT_ID: z.string().default(""),
+  DISCORD_CLIENT_SECRET: z.string().default(""),
+  /** Discord Developer Portal に登録するコールバックURL */
+  DISCORD_REDIRECT_URI: z
+    .string()
+    .default("https://reviews.luxdum.win/auth/discord/callback"),
   /**
    * CORSで許可するオリジン(カンマ区切り)。
    * 拡張機能からの通信は Service Worker +(host_permissions) で行い CORS は不要。
@@ -42,9 +47,9 @@ const envSchema = z.object({
   RATE_LIMIT_POST_PER_IP_PER_HOUR: z.coerce.number().int().positive().default(10),
   // バースト対策: 直近5分での投稿数 (荒らしの短時間連投を止める)
   RATE_LIMIT_POST_PER_IP_PER_5MIN: z.coerce.number().int().positive().default(2),
-  RATE_LIMIT_POST_PER_ANON_PER_HOUR: z.coerce.number().int().positive().default(5),
+  RATE_LIMIT_POST_PER_USER_PER_HOUR: z.coerce.number().int().positive().default(5),
   RATE_LIMIT_REPORT_PER_IP_PER_HOUR: z.coerce.number().int().positive().default(20),
-  RATE_LIMIT_REPORT_PER_ANON_PER_HOUR: z.coerce.number().int().positive().default(10),
+  RATE_LIMIT_REPORT_PER_USER_PER_HOUR: z.coerce.number().int().positive().default(10),
   RATE_LIMIT_LIST_PER_IP_PER_MINUTE: z.coerce.number().int().positive().default(120),
   RATE_LIMIT_MINE_PER_IP_PER_MINUTE: z.coerce.number().int().positive().default(30),
   RATE_LIMIT_ADMIN_PER_IP_PER_MINUTE: z.coerce.number().int().positive().default(20),
@@ -61,8 +66,8 @@ export type Config = {
   env: Env["NODE_ENV"];
   port: number;
   databaseUrl: string;
-  pepper: string;
   adminToken: string;
+  discord: { clientId: string; clientSecret: string; redirectUri: string };
   corsOrigins: string[];
   trustedProxyCidrs: string[];
   minBodyLen: number;
@@ -71,9 +76,9 @@ export type Config = {
   rateLimits: {
     postPerIpPerHour: number;
     postPerIpPer5Min: number;
-    postPerAnonPerHour: number;
+    postPerUserPerHour: number;
     reportPerIpPerHour: number;
-    reportPerAnonPerHour: number;
+    reportPerUserPerHour: number;
     listPerIpPerMinute: number;
     minePerIpPerMinute: number;
     adminPerIpPerMinute: number;
@@ -97,8 +102,12 @@ export function parseConfig(env: NodeJS.ProcessEnv): Config {
     env: e.NODE_ENV,
     port: e.PORT,
     databaseUrl: e.DATABASE_URL,
-    pepper: e.PEPPER,
     adminToken: e.ADMIN_TOKEN,
+    discord: {
+      clientId: e.DISCORD_CLIENT_ID,
+      clientSecret: e.DISCORD_CLIENT_SECRET,
+      redirectUri: e.DISCORD_REDIRECT_URI,
+    },
     corsOrigins: e.CORS_ORIGINS.split(",")
       .map((s) => s.trim())
       .filter(Boolean),
@@ -111,9 +120,9 @@ export function parseConfig(env: NodeJS.ProcessEnv): Config {
     rateLimits: {
       postPerIpPerHour: e.RATE_LIMIT_POST_PER_IP_PER_HOUR,
       postPerIpPer5Min: e.RATE_LIMIT_POST_PER_IP_PER_5MIN,
-      postPerAnonPerHour: e.RATE_LIMIT_POST_PER_ANON_PER_HOUR,
+      postPerUserPerHour: e.RATE_LIMIT_POST_PER_USER_PER_HOUR,
       reportPerIpPerHour: e.RATE_LIMIT_REPORT_PER_IP_PER_HOUR,
-      reportPerAnonPerHour: e.RATE_LIMIT_REPORT_PER_ANON_PER_HOUR,
+      reportPerUserPerHour: e.RATE_LIMIT_REPORT_PER_USER_PER_HOUR,
       listPerIpPerMinute: e.RATE_LIMIT_LIST_PER_IP_PER_MINUTE,
       minePerIpPerMinute: e.RATE_LIMIT_MINE_PER_IP_PER_MINUTE,
       adminPerIpPerMinute: e.RATE_LIMIT_ADMIN_PER_IP_PER_MINUTE,

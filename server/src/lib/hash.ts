@@ -1,13 +1,4 @@
-import { createHmac, createHash, timingSafeEqual } from "node:crypto";
-
-/**
- * 匿名IDの保存はサーバー側秘密値 (pepper) での HMAC-SHA256 ハッシュのみ。
- * 生の匿名IDはDBにも保存しない。ハッシュが漏洩しても、pepper がないと
- * 匿名IDへ逆算できず、また pepper を含まない単純ハッシュテーブル攻撃も無効。
- */
-export function authorHash(pepper: string, anonId: string): string {
-  return createHmac("sha256", pepper).update(anonId, "utf8").digest("hex");
-}
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 
 /** ETag 用の内容ハッシュ (先頭16桁) */
 export function contentHash(payload: string): string {
@@ -24,4 +15,14 @@ export function safeEqual(a: string, b: string): boolean {
     return false;
   }
   return timingSafeEqual(ab, bb);
+}
+
+/** セッショントークン・ログインコード・OAuth state の保存用ハッシュ */
+export function sha256Hex(value: string): string {
+  return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+/** 不透明なランダム値 (base64url)。セッショントークン等に使う */
+export function randomToken(bytes = 32): string {
+  return randomBytes(bytes).toString("base64url");
 }

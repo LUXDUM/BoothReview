@@ -43,14 +43,6 @@ export const ratingSchema = z
   .min(1, "rating must be between 1 and 5")
   .max(5, "rating must be between 1 and 5");
 
-/** 匿名UUID。拡張が生成する (crypto.randomUUID) 形式のみ受け付ける */
-export const anonIdSchema = z
-  .string()
-  .regex(
-    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
-    "anon id must be a UUID",
-  );
-
 export const itemIdSchema = z.coerce
   .number()
   .int("item id must be an integer")

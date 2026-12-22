@@ -1,6 +1,6 @@
 # 運用手順 (Ubuntu Server / Docker Compose)
 
-> 結合確認 (全機能の curl スモークテスト) は `server/docker/smoke.sh` を参照。
+> 結合確認 (curl スモークテスト) は `server/docker/smoke.sh` を参照。投稿系の確認には、拡張でログインして取得したセッショントークンを `SMOKE_TOKEN_A` 等で渡す。
 
 
 ## 1. 初期セットアップ
@@ -24,11 +24,27 @@ node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 | 変数 | 説明 |
 |---|---|
 | `POSTGRES_PASSWORD` | DBのパスワード |
-| `PEPPER` | 匿名IDハッシュ化の秘密値。**一度運用を始めたら変更しない** |
+| `DISCORD_CLIENT_ID` / `DISCORD_CLIENT_SECRET` | Discord OAuth のクライアント情報 (下記)。未設定だとログイン開始が 503 |
+| `DISCORD_REDIRECT_URI` | Discord に登録するコールバックURL |
 | `ADMIN_TOKEN` | 管理APIの Bearer トークン |
 | `TUNNEL_TOKEN` | Cloudflare Tunnel のトークン (後述) |
 | `BACKUP_DIR` | バックアップ保存先。別ディスクなら `/mnt/backup/boothreview` など |
 | `API_PORT` | サーバー内のAPIポート (127.0.0.1 のみに bind) |
+
+### Discord アプリの作成と redirect URI 登録
+
+投稿ログインには Discord OAuth を使う (scope は `identify` のみで、メールは取得しない)。
+
+1. [Discord Developer Portal](https://discord.com/developers/applications) → **New Application** でアプリを作成する
+2. 左メニュー **OAuth2** を開き、**Redirects** にコールバックURLを追加する
+   - 本番: `https://reviews.luxdum.win/auth/discord/callback`
+   - 別のドメインで運用する場合は、そのドメインの `/auth/discord/callback` を登録し、`.env` の `DISCORD_REDIRECT_URI` も同じ値にする (完全一致が必要)
+3. 同じ OAuth2 画面の **Client ID** と **Client Secret** (Reset Secret で表示) を `.env` の `DISCORD_CLIENT_ID` / `DISCORD_CLIENT_SECRET` に設定する
+4. `docker compose up -d --build` で再起動し、拡張からログインできることを確認する
+
+- Client Secret はコードや git に入れず、`.env` のみで管理する。漏れたら Developer Portal で Reset Secret して `.env` を差し替える
+- 未設定のままでもサーバーは起動し、レビューの閲覧はできる。ログイン開始 (`GET /auth/discord/start`) だけが 503 を返す
+- 拡張側のリダイレクト先 (`https://<拡張ID>.chromiumapp.org/...`) は Discord には登録しない。サーバーが検証して戻す
 
 ### バックアップ先ディレクトリ
 
@@ -137,6 +153,14 @@ curl -X PATCH ... -d '{"status":"published"}' "$BASE/v1/admin/reviews/<id>"
 
 # 4) 削除 (status='deleted' として論理削除)
 curl -X PATCH ... -d '{"status":"deleted"}' "$BASE/v1/admin/reviews/<id>"
+
+# 5) 作者で検索 (Discord username / 表示名 / ID の部分一致)
+curl -H "Authorization: Bearer $TOKEN" "$BASE/v1/admin/reviews?author=<usernameの一部>"
+
+# 6) 投稿禁止 (BAN) / 解除。対象レビューの投稿者単位。旧匿名レビューはBAN不可 (400)
+curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"reviewId":<id>}' "$BASE/v1/admin/blocks"
+curl -X DELETE -H "Authorization: Bearer $TOKEN" "$BASE/v1/admin/blocks/<reviewId>"
 ```
 
 ## 7. アップデート / メンテ
@@ -162,4 +186,7 @@ docker compose up -d --build   # ビルド + マイグレーション適用 + �
 | `healthz` が 503 | `docker compose logs db`、DBの起動とパスワード |
 |留意された cloudflared の再起動 | `docker compose logs cloudflared` — Token が正しく .env に置かれているか |
 | 429 が異常に多い | `.env` のレート制限値と本拠地の IP 変動 |
-| 予約POSTが 400 | `MIN_BODY_LEN` と本文の文字数、匿名IDの形式 (UUID) |
+| 投稿POSTが 400 | `MIN_BODY_LEN` と本文の文字数 |
+| 投稿POSTが 401 | 未ログイン・セッション期限切れ (30日)。拡張で再ログイン |
+| ログイン開始が 503 | `.env` の `DISCORD_CLIENT_ID` / `DISCORD_CLIENT_SECRET` 未設定 |
+| Discord認可でエラー | Developer Portal の Redirects と `DISCORD_REDIRECT_URI` の完全一致を確認 |

@@ -1,15 +1,40 @@
 /**
- * レビュー永続化のインターフェース。
+ * レビュー・ユーザー永続化のインターフェース。
  * ルート層はこの型にのみ依存し、テストではインメモリ実装(DBなし)で差し替える。
  */
 
 export type ReviewStatus = "published" | "hidden" | "deleted";
 
+/** Discord ログインしたユーザー */
+export type UserRecord = {
+  id: number;
+  discordId: string;
+  username: string;
+  displayName: string;
+  avatarUrl: string | null;
+};
+
+/** レビューに表示する作者情報。旧匿名レビューは displayName のみで他は null */
+export type AuthorInfo = {
+  displayName: string;
+  username: string | null;
+  avatarUrl: string | null;
+};
+
+export const LEGACY_AUTHOR: AuthorInfo = {
+  displayName: "匿名ユーザー（旧）",
+  username: null,
+  avatarUrl: null,
+};
+
 export type ReviewRecord = {
   id: number;
   itemId: number;
-  /** 匿名ID を pepper で HMAC-SHA256 したハッシュ (author_hash)。公開側では短縮頭8文字のみ出る */
-  authorHash: string;
+  /** 投稿ユーザー (旧匿名レビューは null) */
+  userId: number | null;
+  /** 旧匿名レビューの匿名IDハッシュ (新規投稿では null)。APIには出さない */
+  authorHash: string | null;
+  author: AuthorInfo;
   rating: number;
   body: string;
   /** 投稿元URLから採取したショップのサブドメイン (未記録なら null / undefined) */
@@ -26,16 +51,71 @@ export type OwnLookup = { found: boolean; owned: boolean; review: ReviewRecord |
 
 /** 投稿禁止 (BAN) の記録。管理ダッシュボードの一覧と解除に使う */
 export type AuthorBlockRecord = {
-  authorHash: string;
+  userId: number | null;
+  author: AuthorInfo;
   reason: string | null;
   createdAt: Date;
-  /** BAN解除の参照用に、この匿名IDのレビュー1件のID (レビューがない場合は null) */
+  /** BAN解除の参照用に、このユーザーのレビュー1件のID (レビューがない場合は null) */
   sampleReviewId: number | null;
+};
+
+export type DiscordProfileInput = {
+  discordId: string;
+  username: string;
+  displayName: string;
+  avatarUrl: string | null;
 };
 
 export type ReviewRepository = {
   /** DB到達確認 (healthz) */
   ping(): Promise<void>;
+
+  // --- 認証 (Discord OAuth) ---
+
+  /** OAuth state を保存する (state 自体はハッシュのみ) */
+  createOAuthState(input: {
+    stateHash: string;
+    redirectUri: string;
+    extensionState: string;
+    expiresAt: Date;
+  }): Promise<void>;
+
+  /** OAuth state を一回限りで消費する。期限切れ・不存在は null */
+  consumeOAuthState(
+    stateHash: string,
+  ): Promise<{ redirectUri: string; extensionState: string } | null>;
+
+  /** Discord プロフィールでユーザーを作成/更新し、最終ログインを更新する */
+  upsertUser(profile: DiscordProfileInput): Promise<UserRecord>;
+
+  getUser(id: number): Promise<UserRecord | null>;
+
+  /** 一回限りログインコードを保存する (コード自体はハッシュのみ) */
+  createLoginCode(input: { codeHash: string; userId: number; expiresAt: Date }): Promise<void>;
+
+  /** ログインコードを一回限りで消費し、ユーザーIDを返す。期限切れ・不存在は null */
+  consumeLoginCode(codeHash: string): Promise<number | null>;
+
+  /** セッションを保存する (トークン自体はハッシュのみ) */
+  createSession(input: { tokenHash: string; userId: number; expiresAt: Date }): Promise<void>;
+
+  /** セッションからユーザーを引く。期限切れ・不存在は null */
+  findSessionUser(tokenHash: string): Promise<{ user: UserRecord; expiresAt: Date } | null>;
+
+  /** セッションを失効させる (存在しなくても成功扱い) */
+  deleteSession(tokenHash: string): Promise<void>;
+
+  /** プロフィール用の自分の集計 (公開レビューのみ) */
+  getUserStats(userId: number): Promise<{ reviewCount: number; averageRating: number | null }>;
+
+  /** 自分のレビュー一覧 (全ステータス、新しい順) */
+  listUserReviews(
+    userId: number,
+    page: number,
+    perPage: number,
+  ): Promise<{ items: ReviewRecord[]; total: number }>;
+
+  // --- レビュー ---
 
   /** 公開中レビューの一覧 (作成日時の新しい順) */
   listPublishedReviews(
@@ -60,16 +140,16 @@ export type ReviewRepository = {
     perPage: number,
   ): Promise<{ items: ReviewRecord[]; total: number }>;
 
-  /** 自分のレビュー (同一匿名ID = author_hash)。公開/非公開どちらも対象 */
-  findReviewByAuthor(itemId: number, authorHashHex: string): Promise<ReviewRecord | null>;
+  /** 自分のレビュー (同一ユーザー)。公開/非公開どちらも対象 */
+  findReviewByUser(itemId: number, userId: number): Promise<ReviewRecord | null>;
 
   /**
-   * 投稿。同一 (item_id, author_hash) があれば更新 (仕様 5.2: 再投稿は更新扱い)。
-   * ステータスは変更しない(管理者/通報で非表示にされたものを投稿で復活させない)。
+   * 投稿。同一 (item_id, user_id) があれば更新 (再投稿は更新扱い)。
+   * hidden は復活させない。deleted からの再投稿は公開に戻す。
    */
   upsertReview(input: {
     itemId: number;
-    authorHashHex: string;
+    userId: number;
     rating: number;
     body: string;
     /** 投稿元のショップサブドメイン (指定時のみ更新)。ショップ集計に使用 */
@@ -80,14 +160,14 @@ export type ReviewRepository = {
 
   updateOwnReview(
     id: number,
-    authorHashHex: string,
+    userId: number,
     patch: { rating?: number | undefined; body?: string | undefined; shop?: string | undefined },
   ): Promise<OwnLookup>;
 
-  deleteOwnReview(id: number, authorHashHex: string): Promise<{ found: boolean; owned: boolean }>;
+  deleteOwnReview(id: number, userId: number): Promise<{ found: boolean; owned: boolean }>;
 
-  /** 通報登録。同一 (review_id, reporter_hash) の重複は追加しない */
-  addReport(reviewId: number, reporterHashHex: string): Promise<{ added: boolean }>;
+  /** 通報登録。同一 (review_id, reporter_user_id) の重複は追加しない */
+  addReport(reviewId: number, reporterUserId: number): Promise<{ added: boolean }>;
 
   /** 対象レビューに付いた通報の総数 */
   countReports(reviewId: number): Promise<number>;
@@ -95,7 +175,7 @@ export type ReviewRepository = {
   /** 管理者操作 / 自動非表示: status の変更 (物理削除はしない) */
   setStatus(reviewId: number, status: ReviewStatus, hiddenReason: string | null): Promise<boolean>;
 
-  /** 管理用一覧 (status / itemId / 本文検索 / 並び順で絞り込み, 通報数付き) */
+  /** 管理用一覧 (status / itemId / 本文検索 / 作者検索 / 並び順で絞り込み, 通報数付き) */
   adminListReviews(filter: AdminListFilter): Promise<{ items: Array<ReviewRecord & { reportCount: number }>; total: number }>;
 
   /**
@@ -107,12 +187,12 @@ export type ReviewRepository = {
   /** 投稿禁止リスト (作成日時の新しい順) */
   listAuthorBlocks(): Promise<AuthorBlockRecord[]>;
 
-  isAuthorBlocked(authorHashHex: string): Promise<boolean>;
+  isUserBlocked(userId: number): Promise<boolean>;
 
-  /** 登録済みでも上書きしない。戻り値は「本次新規に登録したか」 */
-  blockAuthor(authorHashHex: string, reason: string | null): Promise<boolean>;
+  /** 登録済みでも上書きしない。戻り値は「今回新規に登録したか」 */
+  blockUser(userId: number, reason: string | null): Promise<boolean>;
 
-  unblockAuthor(authorHashHex: string): Promise<boolean>;
+  unblockUser(userId: number): Promise<boolean>;
 };
 
 export type AdminListFilter = {
@@ -120,8 +200,8 @@ export type AdminListFilter = {
   itemId?: number | undefined;
   /** 本文の部分一致検索 (LIKE) */
   query?: string | undefined;
-  /** 匿名ID (生UUID) で検索 — ルート層でハッシュ化して渡される */
-  authorHashHex?: string | undefined;
+  /** 作者検索: Discord username / 表示名 / Discord ID の部分一致 */
+  authorQuery?: string | undefined;
   /** 並び順。未指定は作成日時の新しい順 */
   order?: "created" | "reports" | undefined;
   page: number;

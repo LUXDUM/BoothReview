@@ -4,13 +4,18 @@ import { cors } from "hono/cors";
 import { promises as fsp } from "node:fs";
 import { z, ZodError } from "zod";
 import type { Config } from "../config.js";
-import type { ReviewRecord, ReviewRepository, ReviewStatus } from "../lib/repo.js";
+import type {
+  AuthorInfo,
+  ReviewRecord,
+  ReviewRepository,
+  ReviewStatus,
+  UserRecord,
+} from "../lib/repo.js";
 import type { RateLimiter } from "../lib/rate-limit.js";
 import type { Logger } from "../lib/logger.js";
 import { AppError, Errors, errorBody } from "../lib/errors.js";
 import {
   adminStatusSchema,
-  anonIdSchema,
   createBodySchema,
   createPerPageSchema,
   itemIdSchema,
@@ -18,17 +23,26 @@ import {
   ratingSchema,
   shopSchema,
 } from "../lib/validation.js";
-import { authorHash } from "../lib/hash.js";
+import { randomToken, sha256Hex } from "../lib/hash.js";
 import { extractClientIp } from "../lib/ip.js";
 import { assertBodyAllowed, createRepostGuard, type RepostGuard } from "../lib/moderation.js";
+import {
+  DISCORD_AUTHORIZE_URL,
+  DiscordAuthError,
+  createDiscordClient,
+  type DiscordClient,
+} from "../lib/discord.js";
 
 const HOUR_MS = 60 * 60 * 1000;
 const MINUTE_MS = 60 * 1000;
 const FIVE_MIN_MS = 5 * 60 * 1000;
 const MAX_BODY_BYTES = 64 * 1024;
+const OAUTH_STATE_TTL_MS = 10 * MINUTE_MS;
+const LOGIN_CODE_TTL_MS = 5 * MINUTE_MS;
+const SESSION_TTL_MS = 30 * 24 * HOUR_MS;
 
-/** BAN 匿名ID向けのエラー文言 (拡張機能のフォームにそのまま表示される) */
-const BANNED_MESSAGE = "この匿名IDは管理者により投稿が禁止されています";
+/** BAN ユーザー向けのエラー文言 (拡張機能のフォームにそのまま表示される) */
+const BANNED_MESSAGE = "このアカウントは管理者により投稿が禁止されています";
 
 export type AppDeps = {
   config: Config;
@@ -37,26 +51,23 @@ export type AppDeps = {
   logger: Logger;
   /** 同一本文連投の判定 (省略時は実時間のインメモリ実装)。テストで時計を差し替える */
   repostGuard?: RepostGuard;
+  /** Discord 通信 (省略時は実API)。テストで差し替える */
+  discordClient?: DiscordClient;
 };
 
 type PublicReview = {
   id: number;
-  /** 投稿者の匿名ID短縮ハッシュ (先頭8文字。UUID自体は返さない。なりすまし防止のため) */
-  author: string;
+  author: AuthorInfo;
   rating: number;
   body: string;
   createdAt: string;
   updatedAt: string;
 };
 
-/**
- * 公開レスポンス。匿名IDの生値とフルハッシュは返さない (短縮ハッシュのみ)。
- * フルハッシュがないと本人確認 (PATCH/DELETE) のなりすましができないため。
- */
 function toPublic(r: ReviewRecord): PublicReview {
   return {
     id: r.id,
-    author: r.authorHash.slice(0, 8),
+    author: r.author,
     rating: r.rating,
     body: r.body,
     createdAt: r.createdAt.toISOString(),
@@ -64,12 +75,22 @@ function toPublic(r: ReviewRecord): PublicReview {
   };
 }
 
+function toUserJson(u: UserRecord) {
+  return {
+    id: u.id,
+    discordId: u.discordId,
+    username: u.username,
+    displayName: u.displayName,
+    avatarUrl: u.avatarUrl,
+  };
+}
+
 function toAdminReview(r: ReviewRecord & { reportCount: number }) {
   return {
     id: r.id,
     itemId: r.itemId,
-    /** 匿名IDのハッシュ短縮 (管理UIの検索/識別用。管理画面でしか出ない) */
-    author: r.authorHash.slice(0, 8),
+    userId: r.userId,
+    author: r.author,
     rating: r.rating,
     body: r.body,
     status: r.status,
@@ -131,17 +152,22 @@ type Req = {
   env?: { incoming?: { socket?: { remoteAddress?: string } } };
 };
 
-function clientIpOf(c: Req): string | null {
-  const headers = new Headers();
-  const cfIp = c.req.header("cf-connecting-ip");
-  if (cfIp) headers.set("cf-connecting-ip", cfIp);
-  const { ip } = extractClientIp({
-    remoteAddress: c.env?.incoming?.socket?.remoteAddress ?? null,
-    headers,
-    trustedProxyCidrs: [],
-    // config.trustedProxyCidrs
-  });
-  return ip;
+/**
+ * 拡張のリダイレクト先検証。
+ * https かつ *.chromiumapp.org のみ許可し、資格情報・ポート付きは拒否する
+ * (オープンリダイレクトでログインコードを盗まれないため)。
+ */
+export function isAllowedExtensionRedirect(raw: string): boolean {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (u.protocol !== "https:") return false;
+  if (u.username !== "" || u.password !== "") return false;
+  if (u.port !== "") return false;
+  return u.hostname.endsWith(".chromiumapp.org");
 }
 
 export function createApp(deps: AppDeps): Hono {
@@ -151,6 +177,9 @@ export function createApp(deps: AppDeps): Hono {
   const perPageSchema = createPerPageSchema(config);
   // 同一本文連投の判定 (メモリ内。プロセス再起動でリセット)
   const repostGuard = deps.repostGuard ?? createRepostGuard();
+  const discordClient = deps.discordClient ?? createDiscordClient(config.discord);
+  const discordConfigured =
+    config.discord.clientId.length > 0 && config.discord.clientSecret.length > 0;
 
   const app = new Hono();
 
@@ -193,8 +222,7 @@ export function createApp(deps: AppDeps): Hono {
       if (err.code === "RATE_LIMITED" && typeof err.extra?.retryAfterSeconds === "number") {
         headers["Retry-After"] = String(Math.ceil(err.extra.retryAfterSeconds));
       }
-      // err.status は 400/401/403/404/409/429/500 のいずれかに限る (STATUS_BY_CODE)
-      const status = err.status as 400 | 401 | 403 | 404 | 409 | 429 | 500;
+      const status = err.status as 400 | 401 | 403 | 404 | 409 | 429 | 500 | 503;
       return c.json(errorBody(err.code, err.message, err.extra), status, headers);
     }
     if (err instanceof ZodError) {
@@ -227,12 +255,6 @@ export function createApp(deps: AppDeps): Hono {
     return `${prefix}:ip:${clientIp(c) ?? "unknown"}`;
   }
 
-  function requireAnonHeader(c: unknown): string {
-    const raw = asReq(c).req.header("x-anon-id");
-    if (!raw) throw Errors.validation("X-Anon-ID header is required");
-    return parseWith(anonIdSchema, raw);
-  }
-
   function limitOrThrow(bucketKey: string, limit: number, windowMs: number): void {
     const r = limiter.hit(bucketKey, limit, windowMs);
     if (!r.allowed) throw Errors.rateLimited(r.retryAfterSeconds);
@@ -240,6 +262,31 @@ export function createApp(deps: AppDeps): Hono {
 
   async function numericParam(c: unknown, name: "itemId" | "id"): Promise<number> {
     return parseWith(itemIdSchema, asReq(c).req.param(name));
+  }
+
+  function pageParams(c: unknown): { page: number; perPage: number } {
+    return {
+      page: parseWith(pageSchema, asReq(c).req.query("page") ?? "1"),
+      perPage: parseWith(
+        perPageSchema,
+        asReq(c).req.query("perPage") ?? String(config.perPageDefault),
+      ),
+    };
+  }
+
+  /** Bearer セッショントークンからログインユーザーを引く。未認証は 401 */
+  async function requireUser(c: unknown): Promise<{ user: UserRecord; tokenHash: string }> {
+    const auth = asReq(c).req.header("authorization") ?? "";
+    const token = auth.startsWith("Bearer ") ? auth.slice("Bearer ".length).trim() : "";
+    if (!token) throw Errors.unauthorized("login required");
+    const tokenHash = sha256Hex(token);
+    const session = await repo.findSessionUser(tokenHash);
+    if (!session) throw Errors.unauthorized("login required");
+    return { user: session.user, tokenHash };
+  }
+
+  async function assertNotBanned(userId: number): Promise<void> {
+    if (await repo.isUserBlocked(userId)) throw Errors.forbidden(BANNED_MESSAGE);
   }
 
   /** 公開 GET 用: ETag + Cache-Control と If-None-Match → 304 */
@@ -271,19 +318,134 @@ export function createApp(deps: AppDeps): Hono {
   // プライバシーポリシー (公開・静的・外部リソース無し)
   app.get("/privacy", (c) => c.html(PRIVACY_HTML));
 
-  app.get("/v1/items/:itemId/reviews", async (c) => {
-    limitOrThrow(
-      ipBucketKey("list", c),
-      config.rateLimits.listPerIpPerMinute,
-      MINUTE_MS,
-    );
-    const itemId = await numericParam(c, "itemId");
-    const page = parseWith(pageSchema, asReq(c).req.query("page") ?? "1");
-    const perPage = parseWith(
-      perPageSchema,
-      asReq(c).req.query("perPage") ?? String(config.perPageDefault),
-    );
+  // --- Discord OAuth ログイン ---
 
+  app.get("/auth/discord/start", async (c) => {
+    if (!discordConfigured) {
+      throw Errors.serviceUnavailable(
+        "Discord ログインが未設定です (DISCORD_CLIENT_ID / DISCORD_CLIENT_SECRET)",
+      );
+    }
+    const redirectUri = asReq(c).req.query("redirect_uri") ?? "";
+    const extensionState = asReq(c).req.query("state") ?? "";
+    if (!isAllowedExtensionRedirect(redirectUri)) {
+      throw Errors.validation("redirect_uri must be an https://*.chromiumapp.org URL");
+    }
+    if (extensionState.length === 0 || extensionState.length > 512) {
+      throw Errors.validation("state is required");
+    }
+    const serverState = randomToken();
+    await repo.createOAuthState({
+      stateHash: sha256Hex(serverState),
+      redirectUri,
+      extensionState,
+      expiresAt: new Date(Date.now() + OAUTH_STATE_TTL_MS),
+    });
+    const authorize = new URL(DISCORD_AUTHORIZE_URL);
+    authorize.searchParams.set("client_id", config.discord.clientId);
+    authorize.searchParams.set("redirect_uri", config.discord.redirectUri);
+    authorize.searchParams.set("response_type", "code");
+    authorize.searchParams.set("scope", "identify");
+    authorize.searchParams.set("state", serverState);
+    return c.redirect(authorize.toString(), 302);
+  });
+
+  app.get("/auth/discord/callback", async (c) => {
+    const state = asReq(c).req.query("state") ?? "";
+    const stored = state ? await repo.consumeOAuthState(sha256Hex(state)) : null;
+    if (!stored) {
+      // 戻し先が分からないため、リダイレクトせずエラーを返す
+      return c.json(
+        errorBody("VALIDATION_ERROR", "ログインの有効期限が切れています。もう一度お試しください"),
+        400,
+      );
+    }
+    const back = (params: Record<string, string>) => {
+      const u = new URL(stored.redirectUri);
+      for (const [k, v] of Object.entries(params)) u.searchParams.set(k, v);
+      u.searchParams.set("state", stored.extensionState);
+      return c.redirect(u.toString(), 302);
+    };
+    const discordError = asReq(c).req.query("error");
+    if (discordError) return back({ error: discordError });
+    const code = asReq(c).req.query("code") ?? "";
+    if (!code) return back({ error: "missing_code" });
+    if (!discordConfigured) return back({ error: "discord_not_configured" });
+
+    let profile;
+    try {
+      profile = await discordClient.fetchProfile(code);
+    } catch (e) {
+      logger.warn(
+        { err: e instanceof Error ? e.message : String(e) },
+        "discord oauth callback failed",
+      );
+      return back({
+        error: e instanceof DiscordAuthError ? "discord_auth_failed" : "discord_unavailable",
+      });
+    }
+    const user = await repo.upsertUser(profile);
+    const loginCode = randomToken();
+    await repo.createLoginCode({
+      codeHash: sha256Hex(loginCode),
+      userId: user.id,
+      expiresAt: new Date(Date.now() + LOGIN_CODE_TTL_MS),
+    });
+    return back({ code: loginCode });
+  });
+
+  app.post("/v1/auth/exchange", async (c) => {
+    limitOrThrow(ipBucketKey("auth", c), config.rateLimits.minePerIpPerMinute, MINUTE_MS);
+    const { code } = parseWith(
+      z.object({ code: z.string().min(1).max(512) }),
+      await readJson(c),
+    );
+    const userId = await repo.consumeLoginCode(sha256Hex(code));
+    if (userId === null) throw Errors.unauthorized("invalid or expired login code");
+    const user = await repo.getUser(userId);
+    if (!user) throw Errors.unauthorized("invalid or expired login code");
+    const token = randomToken();
+    const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
+    await repo.createSession({ tokenHash: sha256Hex(token), userId: user.id, expiresAt });
+    return c.json({ token, expiresAt: expiresAt.toISOString(), user: toUserJson(user) });
+  });
+
+  app.post("/v1/auth/logout", async (c) => {
+    const { tokenHash } = await requireUser(c);
+    await repo.deleteSession(tokenHash);
+    return c.json({ ok: true });
+  });
+
+  app.get("/v1/me", async (c) => {
+    const { user } = await requireUser(c);
+    const stats = await repo.getUserStats(user.id);
+    return c.json({ user: toUserJson(user), stats });
+  });
+
+  app.get("/v1/me/reviews", async (c) => {
+    const { user } = await requireUser(c);
+    const { page, perPage } = pageParams(c);
+    const { items, total } = await repo.listUserReviews(user.id, page, perPage);
+    return c.json({
+      reviews: items.map((r) => ({
+        ...toPublic(r),
+        itemId: r.itemId,
+        shop: r.shop ?? null,
+        status: r.status,
+      })),
+      page,
+      perPage,
+      total,
+      totalPages: Math.max(1, Math.ceil(total / perPage)),
+    });
+  });
+
+  // --- 公開レビュー (未ログイン可) ---
+
+  app.get("/v1/items/:itemId/reviews", async (c) => {
+    limitOrThrow(ipBucketKey("list", c), config.rateLimits.listPerIpPerMinute, MINUTE_MS);
+    const itemId = await numericParam(c, "itemId");
+    const { page, perPage } = pageParams(c);
     const { items, total } = await repo.listPublishedReviews(itemId, page, perPage);
     const payload = {
       reviews: items.map(toPublic),
@@ -327,11 +489,7 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   app.get("/v1/items/:itemId/summary", async (c) => {
-    limitOrThrow(
-      ipBucketKey("list", c),
-      config.rateLimits.listPerIpPerMinute,
-      MINUTE_MS,
-    );
+    limitOrThrow(ipBucketKey("list", c), config.rateLimits.listPerIpPerMinute, MINUTE_MS);
     const itemId = await numericParam(c, "itemId");
     const { reviewCount, ratingSum } = await repo.getSummary(itemId);
     const payload = {
@@ -361,11 +519,7 @@ export function createApp(deps: AppDeps): Hono {
   app.get("/v1/shops/:shop/reviews", async (c) => {
     limitOrThrow(ipBucketKey("list", c), config.rateLimits.listPerIpPerMinute, MINUTE_MS);
     const shop = parseWith(shopSchema, asReq(c).req.param("shop"));
-    const page = parseWith(pageSchema, asReq(c).req.query("page") ?? "1");
-    const perPage = parseWith(
-      perPageSchema,
-      asReq(c).req.query("perPage") ?? String(config.perPageDefault),
-    );
+    const { page, perPage } = pageParams(c);
     const { items, total } = await repo.listShopReviews(shop, page, perPage);
     const payload = {
       // ショップ一覧では元商品へのリンクのために itemId を追加する
@@ -380,52 +534,40 @@ export function createApp(deps: AppDeps): Hono {
     return c.json(payload);
   });
 
+  // --- ログイン必須 (投稿・編集・削除・通報) ---
+
   app.get("/v1/items/:itemId/mine", async (c) => {
-    limitOrThrow(
-      ipBucketKey("mine", c),
-      config.rateLimits.minePerIpPerMinute,
-      MINUTE_MS,
-    );
+    limitOrThrow(ipBucketKey("mine", c), config.rateLimits.minePerIpPerMinute, MINUTE_MS);
+    const { user } = await requireUser(c);
     const itemId = await numericParam(c, "itemId");
-    const anonId = requireAnonHeader(c);
-    const hash = authorHash(config.pepper, anonId);
-    const review = await repo.findReviewByAuthor(itemId, hash);
+    const review = await repo.findReviewByUser(itemId, user.id);
     // 削除済み (deleted) は「自分のレビューが無い」扱い (再投稿できる)
     return c.json({ review: review && review.status !== "deleted" ? toPublic(review) : null });
   });
 
   app.post("/v1/items/:itemId/reviews", async (c) => {
+    const { user } = await requireUser(c);
     const itemId = await numericParam(c, "itemId");
     const input = parseWith(
       z.object({
         rating: ratingSchema,
         body: bodySchema,
-        anonId: anonIdSchema,
         /** 投稿元URLから採取したショップのサブドメイン (省略可) */
         shop: shopSchema.optional(),
       }),
       await readJson(c),
     );
-    const hash = authorHash(config.pepper, input.anonId);
-    // BAN 照合 (投稿禁止の匿名IDは新規投稿/更新ともに 403)
-    if (await repo.isAuthorBlocked(hash)) throw Errors.forbidden(BANNED_MESSAGE);
-    limitOrThrow(
-      `post:anon:${hash}`,
-      config.rateLimits.postPerAnonPerHour,
-      HOUR_MS,
-    );
+    // BAN 照合 (投稿禁止のユーザーは新規投稿/更新ともに 403)
+    await assertNotBanned(user.id);
+    limitOrThrow(`post:user:${user.id}`, config.rateLimits.postPerUserPerHour, HOUR_MS);
 
     // 自分のレビューの書き直し (upsert の更新経路) はバースト制限・連投判定の対象外
-    const existing = await repo.findReviewByAuthor(itemId, hash);
+    const existing = await repo.findReviewByUser(itemId, user.id);
     if (!existing) {
       // バースト対策: 直近5分に同一IPから新規投稿ばかり来るのを止める
       limitOrThrow(ipBucketKey("post5", c), config.rateLimits.postPerIpPer5Min, FIVE_MIN_MS);
-      limitOrThrow(
-        ipBucketKey("post", c),
-        config.rateLimits.postPerIpPerHour,
-        HOUR_MS,
-      );
-      repostGuard.assertNotRepost(hash, input.body);
+      limitOrThrow(ipBucketKey("post", c), config.rateLimits.postPerIpPerHour, HOUR_MS);
+      repostGuard.assertNotRepost(String(user.id), input.body);
     }
 
     // 本文の機械的スパム判定 (URL 数上限) は更新時も適用する
@@ -433,21 +575,20 @@ export function createApp(deps: AppDeps): Hono {
 
     const { review, created } = await repo.upsertReview({
       itemId,
-      authorHashHex: hash,
+      userId: user.id,
       rating: input.rating,
       body: input.body,
       shop: input.shop,
     });
-    repostGuard.record(hash, review.body);
+    repostGuard.record(String(user.id), review.body);
     return c.json({ review: toPublic(review), created }, created ? 201 : 200);
   });
 
   app.patch("/v1/reviews/:id", async (c) => {
+    const { user } = await requireUser(c);
     const id = await numericParam(c, "id");
-    const anonId = requireAnonHeader(c);
-    const hash = authorHash(config.pepper, anonId);
     // BAN 照合 (書き込みはすべて禁止。自分のレビューの削除のみ DELETE で可能にしてある)
-    if (await repo.isAuthorBlocked(hash)) throw Errors.forbidden(BANNED_MESSAGE);
+    await assertNotBanned(user.id);
     const input = parseWith(
       z
         .object({
@@ -464,55 +605,45 @@ export function createApp(deps: AppDeps): Hono {
     );
     if (input.body !== undefined) {
       assertBodyAllowed(input.body);
-      repostGuard.assertNotRepost(hash, input.body);
+      repostGuard.assertNotRepost(String(user.id), input.body);
     }
-    const res = await repo.updateOwnReview(id, hash, {
+    const res = await repo.updateOwnReview(id, user.id, {
       rating: input.rating,
       body: input.body,
       shop: input.shop,
     });
     if (!res.found) throw Errors.notFound();
     if (!res.owned) throw Errors.forbidden();
-    if (res.owned && input.body !== undefined) repostGuard.record(hash, input.body);
+    if (res.owned && input.body !== undefined) repostGuard.record(String(user.id), input.body);
     return c.json({ review: res.review ? toPublic(res.review) : null });
   });
 
   app.delete("/v1/reviews/:id", async (c) => {
+    const { user } = await requireUser(c);
     const id = await numericParam(c, "id");
-    const anonId = requireAnonHeader(c);
-    const hash = authorHash(config.pepper, anonId);
-    const res = await repo.deleteOwnReview(id, hash);
+    const res = await repo.deleteOwnReview(id, user.id);
     if (!res.found) throw Errors.notFound();
     if (!res.owned) throw Errors.forbidden();
     return c.json({ ok: true });
   });
 
   app.post("/v1/reviews/:id/report", async (c) => {
+    const { user } = await requireUser(c);
     const id = await numericParam(c, "id");
-    limitOrThrow(
-      ipBucketKey("report", c),
-      config.rateLimits.reportPerIpPerHour,
-      HOUR_MS,
-    );
-    const input = parseWith(
-      z.object({ anonId: anonIdSchema }),
-      await readJson(c),
-    );
-    const hash = authorHash(config.pepper, input.anonId);
-    // BAN 照合 (禁止された匿名IDの通報は自動hiddenの閾値に影響させない)
-    if (await repo.isAuthorBlocked(hash)) throw Errors.forbidden(BANNED_MESSAGE);
-    limitOrThrow(
-      `report:anon:${hash}`,
-      config.rateLimits.reportPerAnonPerHour,
-      HOUR_MS,
-    );
+    limitOrThrow(ipBucketKey("report", c), config.rateLimits.reportPerIpPerHour, HOUR_MS);
+    // BAN 照合 (禁止されたユーザーの通報は自動hiddenの閾値に影響させない)
+    await assertNotBanned(user.id);
+    limitOrThrow(`report:user:${user.id}`, config.rateLimits.reportPerUserPerHour, HOUR_MS);
 
     const review = await repo.getReview(id);
     if (!review || review.status === "deleted") throw Errors.notFound();
+    if (review.userId === user.id) {
+      throw Errors.forbidden("自分のレビューは通報できません");
+    }
     if (review.status !== "published") {
       throw Errors.validation("this review is not open for reports");
     }
-    const { added } = await repo.addReport(id, hash);
+    const { added } = await repo.addReport(id, user.id);
     if (!added) throw Errors.alreadyReported();
     const reportCount = await repo.countReports(id);
     if (reportCount >= config.reportAutoHideThreshold && review.status === "published") {
@@ -527,7 +658,7 @@ export function createApp(deps: AppDeps): Hono {
   app.use("/v1/admin/*", async (c, next) => {
     const auth = c.req.header("authorization") ?? "";
     if (!safeCompare(auth, `Bearer ${config.adminToken}`)) {
-      throw Errors.unauthorized();
+      throw Errors.unauthorized("admin token required");
     }
     await next();
   });
@@ -571,7 +702,13 @@ export function createApp(deps: AppDeps): Hono {
     limitOrThrow(`admin:${clientIp(c) ?? "unknown"}`, config.rateLimits.adminPerIpPerMinute, MINUTE_MS);
     const data = await repo.adminStats();
     const [disk, backups] = await Promise.all([diskUsage(), listBackups(config.backupDir)]);
-    return c.json({ ...data, disk, backups });
+    return c.json({
+      ...data,
+      // 旧匿名ハッシュ等の内部値は出さず、管理表示用の形に整える
+      topReported: data.topReported.map(toAdminReview),
+      disk,
+      backups,
+    });
   });
 
   app.get("/v1/admin/reviews", async (c) => {
@@ -583,23 +720,17 @@ export function createApp(deps: AppDeps): Hono {
     const itemId = itemIdRaw ? parseWith(itemIdSchema, itemIdRaw) : undefined;
     const queryRaw = asReq(c).req.query("query");
     const query = queryRaw ? parseWith(z.string().min(1).max(200), queryRaw) : undefined;
-    // 匿名ID (生UUID) で検索: サーバー側でハッシュ化してから照合する
-    const anonIdRaw = asReq(c).req.query("anonId");
-    const authorHashHex = anonIdRaw ? authorHash(config.pepper, parseWith(anonIdSchema, anonIdRaw)) : undefined;
+    // 作者検索: Discord username / 表示名 / Discord ID の部分一致
+    const authorRaw = asReq(c).req.query("author");
+    const authorQuery = authorRaw ? parseWith(z.string().min(1).max(200), authorRaw) : undefined;
     const orderRaw = asReq(c).req.query("order");
-    const order = orderRaw
-      ? parseWith(z.enum(["created", "reports"]), orderRaw)
-      : undefined;
-    const page = parseWith(pageSchema, asReq(c).req.query("page") ?? "1");
-    const perPage = parseWith(
-      perPageSchema,
-      asReq(c).req.query("perPage") ?? String(config.perPageDefault),
-    );
+    const order = orderRaw ? parseWith(z.enum(["created", "reports"]), orderRaw) : undefined;
+    const { page, perPage } = pageParams(c);
     const { items, total } = await repo.adminListReviews({
       status,
       itemId,
       query,
-      authorHashHex,
+      authorQuery,
       order,
       page,
       perPage,
@@ -615,10 +746,7 @@ export function createApp(deps: AppDeps): Hono {
 
   app.patch("/v1/admin/reviews/:id", async (c) => {
     const id = await numericParam(c, "id");
-    const { status } = parseWith(
-      z.object({ status: adminStatusSchema }),
-      await readJson(c),
-    );
+    const { status } = parseWith(z.object({ status: adminStatusSchema }), await readJson(c));
     const hiddenReason = status === "hidden" ? "admin" : null;
     const ok = await repo.setStatus(id, status, hiddenReason);
     if (!ok) throw Errors.notFound();
@@ -630,16 +758,16 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   // --- 投稿禁止 (BAN) 管理 ---
-  // 匿名IDのフルハッシュはAPIに一切出さない方針のため、追加/解除ともに
-  // 「対象レビューの ID」経由で匿名IDを参照する。
+  // ユーザー単位。追加/解除ともに「対象レビューの ID」経由でユーザーを参照する。
+  // 旧匿名レビュー (user_id なし) は BAN できない。
 
   app.get("/v1/admin/blocks", async (c) => {
     limitOrThrow(`admin:${clientIp(c) ?? "unknown"}`, config.rateLimits.adminPerIpPerMinute, MINUTE_MS);
     const blocks = await repo.listAuthorBlocks();
     return c.json({
       blocks: blocks.map((b) => ({
-        /** 短縮ハッシュ (管理UIの識別用) */
-        author: b.authorHash.slice(0, 8),
+        userId: b.userId,
+        author: b.author,
         reason: b.reason,
         sampleReviewId: b.sampleReviewId,
         createdAt: b.createdAt.toISOString(),
@@ -656,15 +784,18 @@ export function createApp(deps: AppDeps): Hono {
     );
     const review = await repo.getReview(reviewId);
     if (!review) throw Errors.notFound(`review #${reviewId} not found`);
-    const created = await repo.blockAuthor(review.authorHash, `review:${reviewId}`);
+    if (review.userId === null) {
+      throw Errors.validation("旧匿名レビューの投稿者はBANできません (ログイン制移行前のレビューです)");
+    }
+    const created = await repo.blockUser(review.userId, `review:${reviewId}`);
     if (created) {
-      logger.warn({ reviewId, author: review.authorHash.slice(0, 8) }, "author blocked");
+      logger.warn({ reviewId, userId: review.userId }, "user blocked");
     }
     return c.json({
       ok: true,
       /** 新規登録なら true。すでに禁止済みなら false (冪等) */
       created,
-      block: { author: review.authorHash.slice(0, 8), reviewId },
+      block: { userId: review.userId, author: review.author, reviewId },
     });
   });
 
@@ -673,7 +804,10 @@ export function createApp(deps: AppDeps): Hono {
     const reviewId = await numericParam(c, "id");
     const review = await repo.getReview(reviewId);
     if (!review) throw Errors.notFound(`review #${reviewId} not found`);
-    const removed = await repo.unblockAuthor(review.authorHash);
+    if (review.userId === null) {
+      throw Errors.validation("旧匿名レビューの投稿者はBAN解除の対象ではありません");
+    }
+    const removed = await repo.unblockUser(review.userId);
     return c.json({ ok: true, removed });
   });
 
@@ -737,7 +871,7 @@ const DASHBOARD_HTML = `<!doctype html>
   .pager .muted { font-size: 12px; }
   tbody tr:hover { background: #f8fafc; }
   .shopname { color: #6b7280; font-size: 12px; white-space: nowrap; }
-  .anonid { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  .author { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
   .btn { background: #0074c8; color: #fff; border: none; border-radius: 6px; padding: 8px 16px; cursor: pointer; }
   .btn:disabled { opacity: .5; cursor: default; }
   .ghost { background: #eef0f3; color: #333; border: none; border-radius: 6px; padding: 6px 12px; cursor: pointer; }
@@ -777,11 +911,11 @@ const DASHBOARD_HTML = `<!doctype html>
           <option value="reports">通報が多い順</option>
         </select>
         <input id="sq" type="text" placeholder="本文の部分一致 (任意)">
-        <input id="sanon" type="text" placeholder="匿名ID (UUID / 任意)">
+        <input id="sauthor" type="text" placeholder="作者 (Discord名 / 任意)">
         <button id="sbtn" class="btn" type="button">一覧を取得</button>
         <button id="sreset" class="ghost" type="button">条件をクリア</button>
       </div>
-      <div id="smsg" class="muted" style="margin-top:6px; font-size:12px">条件を絞らずに取得すると、全レビューを新しい順に表示します。匿名IDは拡張機能の「あなたの匿名ID」表示からコピーできます。</div>
+      <div id="smsg" class="muted" style="margin-top:6px; font-size:12px">条件を絞らずに取得すると、全レビューを新しい順に表示します。作者はDiscordの表示名・ユーザー名・IDで検索できます。</div>
       <div id="spager" class="pager"></div>
       <div id="sresults" style="margin-top:10px"></div>
     </section>
@@ -801,6 +935,10 @@ const DASHBOARD_HTML = `<!doctype html>
     if (cls) node.className = cls;
     if (text !== undefined) node.textContent = text;
     return node;
+  }
+  function authorLabel(a) {
+    if (!a) return "―";
+    return a.username ? a.displayName + " (@" + a.username + ")" : a.displayName;
   }
   function statusName(status) {
     return { published: "公開", hidden: "非表示", deleted: "削除" }[status] || status;
@@ -875,7 +1013,7 @@ const DASHBOARD_HTML = `<!doctype html>
     m.style.color = isError ? "#b3261e" : "";
   }
 
-  var SEARCH_HEAD = ["ID", "商品", "ショップ", "評価", "匿名ID", "状態", "通報", "本文", "日時", "操作"];
+  var SEARCH_HEAD = ["ID", "商品", "ショップ", "評価", "作者", "状態", "通報", "本文", "日時", "操作"];
 
   function renderSearch(d) {
     var wrap = $("sresults");
@@ -910,11 +1048,13 @@ const DASHBOARD_HTML = `<!doctype html>
         restore.addEventListener("click", adminPatch(r.id, "published"));
         act.appendChild(restore);
       }
-      // この匿名ID自体を投稿禁止にする (解除は下の BAN リストから)
-      var ban = el("button", "ghost", "禁止");
-      ban.style.marginLeft = "4px";
-      ban.addEventListener("click", adminBan(r.id, r.author));
-      act.appendChild(ban);
+      // このユーザー自体を投稿禁止にする (解除は下の BAN リストから)。旧匿名レビューは対象外
+      if (r.userId !== null && r.userId !== undefined) {
+        var ban = el("button", "ghost", "禁止");
+        ban.style.marginLeft = "4px";
+        ban.addEventListener("click", adminBan(r.id, authorLabel(r.author)));
+        act.appendChild(ban);
+      }
       var link = el("a", "", String(r.itemId));
       link.href = "https://booth.pm/ja/items/" + r.itemId;
       link.target = "_blank";
@@ -926,7 +1066,7 @@ const DASHBOARD_HTML = `<!doctype html>
         itemTd,
         td(r.shop === null || r.shop === undefined ? "―" : r.shop, "shopname"),
         td("★".repeat(r.rating)),
-        td(r.author, "anonid"),
+        td(authorLabel(r.author)),
         stTd,
         td(String(r.reportCount)),
         td(r.body, "clip"),
@@ -956,10 +1096,10 @@ const DASHBOARD_HTML = `<!doctype html>
     };
   }
 
-  // レビュー行の「禁止」: その匿名IDを投稿禁止に登録する
+  // レビュー行の「禁止」: そのユーザーを投稿禁止に登録する
   function adminBan(id, author) {
     return function () {
-      if (!confirm("匿名ID " + author + "… を投稿禁止にしますか?\\n(この匿名IDからの投稿・編集・通報がすべて 403 になります)")) return;
+      if (!confirm(author + " を投稿禁止にしますか?\\n(このユーザーからの投稿・編集・通報がすべて 403 になります)")) return;
       fetch("/v1/admin/blocks", {
         method: "POST",
         headers: { authorization: "Bearer " + sessionStorage.getItem(KEY), "content-type": "application/json" },
@@ -968,7 +1108,7 @@ const DASHBOARD_HTML = `<!doctype html>
         .then(function (res) {
           if (res.status === 401) throw new Error("トークンが違います");
           if (!res.ok) throw new Error("HTTP " + res.status);
-          sMsg("匿名ID " + author + "… を投稿禁止にしました (レビュー #" + id + " 経由)");
+          sMsg(author + " を投稿禁止にしました (レビュー #" + id + " 経由)");
           return loadBlocks();
         })
         .catch(function (e) { sMsg("禁止に失敗: " + e.message, true); });
@@ -998,7 +1138,7 @@ const DASHBOARD_HTML = `<!doctype html>
     if (d.total === 0) { wrap.append(el("div", "muted", "投稿禁止はありません")); return; }
     var t = el("table");
     var tr = el("tr");
-    ["匿名ID", "理由", "登録日時", "操作"].forEach(function (h) { tr.append(el("th", "", h)); });
+    ["ユーザー", "理由", "登録日時", "操作"].forEach(function (h) { tr.append(el("th", "", h)); });
     t.appendChild(tr);
     d.blocks.forEach(function (b) {
       var row = el("tr");
@@ -1006,7 +1146,7 @@ const DASHBOARD_HTML = `<!doctype html>
       if (b.sampleReviewId !== null) {
         var un = el("button", "ghost", "解除");
         un.addEventListener("click", function () {
-          if (!confirm("匿名ID " + b.author + "… の投稿禁止を解除しますか?")) return;
+          if (!confirm(authorLabel(b.author) + " の投稿禁止を解除しますか?")) return;
           fetch("/v1/admin/blocks/" + b.sampleReviewId, {
             method: "DELETE",
             headers: { authorization: "Bearer " + sessionStorage.getItem(KEY) }
@@ -1014,7 +1154,7 @@ const DASHBOARD_HTML = `<!doctype html>
             .then(function (res) {
               if (res.status === 401) throw new Error("トークンが違います");
               if (!res.ok) throw new Error("HTTP " + res.status);
-              sMsg("匿名ID " + b.author + "… の投稿禁止を解除しました");
+              sMsg(authorLabel(b.author) + " の投稿禁止を解除しました");
               return loadBlocks();
             })
             .catch(function (e) { sMsg("解除に失敗: " + e.message, true); });
@@ -1024,7 +1164,7 @@ const DASHBOARD_HTML = `<!doctype html>
         act.append(el("span", "muted", "解除不可 (レビューが無い)"));
       }
       row.append(
-        td(b.author, "anonid"),
+        td(authorLabel(b.author)),
         td(b.reason === null ? "―" : b.reason),
         td(b.createdAt.slice(0, 16).replace("T", " ")),
         act
@@ -1060,9 +1200,9 @@ const DASHBOARD_HTML = `<!doctype html>
     if (st) qs.push("status=" + encodeURIComponent(st));
     if (od) qs.push("order=" + encodeURIComponent(od));
     var q = $("sq").value.trim();
-    var anon = $("sanon").value.trim();
+    var authorQ = $("sauthor").value.trim();
     if (q) qs.push("query=" + encodeURIComponent(q));
-    if (anon) qs.push("anonId=" + encodeURIComponent(anon));
+    if (authorQ) qs.push("author=" + encodeURIComponent(authorQ));
     if (!silent) sMsg("読み込み中…");
     fetch("/v1/admin/reviews?" + qs.join("&"), { headers: { authorization: "Bearer " + t } })
       .then(function (res) {
@@ -1087,7 +1227,7 @@ const DASHBOARD_HTML = `<!doctype html>
     $("fstatus").value = "";
     $("forder").value = "created";
     $("sq").value = "";
-    $("sanon").value = "";
+    $("sauthor").value = "";
     runList(1, true);
   }
 
@@ -1095,7 +1235,7 @@ const DASHBOARD_HTML = `<!doctype html>
   $("sreset").addEventListener("click", resetListFilters);
   $("fstatus").addEventListener("change", function () { runList(1, true); });
   $("forder").addEventListener("change", function () { runList(1, true); });
-  $("sanon").addEventListener("keydown", function (e) { if (e.key === "Enter") runList(1); });
+  $("sauthor").addEventListener("keydown", function (e) { if (e.key === "Enter") runList(1); });
   $("sq").addEventListener("keydown", function (e) { if (e.key === "Enter") runList(1); });
 
   function renderReported(d) {
@@ -1238,38 +1378,41 @@ const PRIVACY_HTML = `<!doctype html>
   <section><h2>1. 扱う情報の範囲</h2>
     <ul>
       <li>本サービスは BOOTH とは無関係な、個人が運営する第三者レビューです。BOOTH 本体 (booth.pm) とは一切通信せず、BOOTH の商品情報を取得・保存しません (扱うのは商品/ショップの ID・サブドメインだけ)。</li>
-      <li>ログイン機能はなく、メールアドレスや氏名、SNS アカウント等の個人を特定できる情報は扱いません。</li>
+      <li>投稿には Discord アカウントでのログインが必要です (閲覧は未ログインでも可能)。Discord から取得するのはユーザーID・ユーザー名・表示名・アバターのみで、メールアドレスは取得しません。</li>
     </ul>
   </section>
 
   <section><h2>2. 保存する情報</h2>
     <ul>
-      <li><strong>匿名IDのハッシュ値</strong> (拡張内で生成したランダム UUID を pepper 付き HMAC-SHA256 でハッシュした値)。元の UUID は保存せず、ハッシュのみで本人性の照合・重複判定を行います。</li>
+      <li><strong>Discord アカウント情報</strong>: ユーザーID・ユーザー名・表示名・アバターURL。レビューの作者表示に使います。</li>
+      <li><strong>セッション</strong>: ログイン状態を保つトークンのハッシュ値と有効期限 (トークン自体は保存しません)。</li>
       <li><strong>レビュー内容</strong>: 5段階評価 (1〜5)・本文。投稿日時 (UTC)。</li>
       <li><strong>ショップのサブドメイン</strong>: 投稿元 URL から採取した <code>xxx.booth.pm</code> のサブドメイン (ショップ単位の集計に使用)。</li>
-      <li><strong>通報の記録</strong>: 通報されたレビューと通報者の匿名IDハッシュ (重複通報の判定のみに使用)。</li>
+      <li><strong>通報の記録</strong>: 通報されたレビューと通報したユーザー (重複通報の判定のみに使用)。</li>
+      <li>ログイン制移行前の匿名レビューは、作者を「匿名ユーザー（旧）」として保持しています。</li>
     </ul>
   </section>
 
   <section><h2>3. 取得・保存しないもの</h2>
     <ul>
       <li><strong>IPアドレス</strong>: 悪用防止 (レート制限) のためにメモリ上で一時的に参照するのみで、データベースやログには保存しません。</li>
-      <li>匿名IDの元値 (UUID)・個人を特定できる情報・BOOTH のログイン情報や Cookie。</li>
+      <li>Discord のパスワードやメールアドレス、BOOTH のログイン情報や Cookie。</li>
       <li>デバッグ用ログにも IP やレビュー本文は出力しません (メソッド・パス・ステータス・処理時間のみ)。</li>
     </ul>
   </section>
 
   <section><h2>4. 外部サービス</h2>
     <ul>
+      <li>ログイン時に Discord の OAuth 認証画面へ遷移します。認可はプロフィール取得 (identify) のみで、Discord 側の取扱いは Discord のプライバシーポリシーをご参照ください。</li>
       <li>本サービスへの通信は Cloudflare (Tunnel / CDN) 経由で受けています。Cloudflare 側ではこれらの技術情報の処理が行われます (詳細は Cloudflare のプライバシーポリシーをご参照ください)。</li>
     </ul>
   </section>
 
   <section><h2>5. 削除・非表示・投稿禁止</h2>
     <ul>
-      <li>自分のレビューは、投稿に使用した端末 (匿名ID) からいつでも拡張内から削除できます。</li>
+      <li>自分のレビューは、ログインした状態でいつでも拡張内から削除できます。</li>
       <li>他の利用者からの通報が一定数に達したレビューは自動で非表示になり、管理者が確認します。</li>
-      <li>悪質な投稿者に対しては、匿名IDのハッシュ単位で「投稿禁止 (BAN)」を登録することがあります (新規投稿・編集・通報ができなくなります)。解除の問い合わせは下記の連絡先へ。</li>
+      <li>悪質な投稿者に対しては、ユーザー単位で「投稿禁止 (BAN)」を登録することがあります (新規投稿・編集・通報ができなくなります)。解除の問い合わせは下記の連絡先へ。</li>
       <li>削除済みのレビューは論理削除のためデータベースと日次バックアップ内に一定期間残ります。</li>
     </ul>
   </section>
@@ -1281,7 +1424,7 @@ const PRIVACY_HTML = `<!doctype html>
     </ul>
   </section>
 
-  <p class="muted">最終更新: 2026-10-24</p>
+  <p class="muted">最終更新: 2026-12-22</p>
 </main>
 </body>
 </html>`;

@@ -95,8 +95,6 @@ export const reviews = pgTable(
     authorHash: char("author_hash", { length: 64 }),
     rating: smallint("rating").notNull(),
     body: text("body").notNull(),
-    /** 添付画像の相対パス (ファイル名)。実ファイルは IMAGE_DIR 配下 */
-    imagePath: text("image_path"),
     status: text("status").notNull().default("published"),
     hiddenReason: text("hidden_reason"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
@@ -200,4 +198,24 @@ export const reviewReactions = pgTable(
     primaryKey({ columns: [t.reviewId, t.userId, t.emoji] }),
     index("review_reactions_user_idx").on(t.userId),
   ],
+);
+
+/**
+ * review_images: レビューの添付画像 (1件につき最大3枚。枚数上限はアプリ側で検証)。
+ * path は相対パス (ファイル名) で、実ファイルは IMAGE_DIR 配下。
+ * 表示順は sort_order 昇順。レビュー行自体は物理削除しないが、
+ * 論理削除 (deleted) のときはアプリ側でこの行とファイルを消す。
+ */
+export const reviewImages = pgTable(
+  "review_images",
+  {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    reviewId: bigint("review_id", { mode: "number" })
+      .notNull()
+      .references(() => reviews.id, { onDelete: "cascade" }),
+    path: text("path").notNull(),
+    sortOrder: integer("sort_order").notNull().default(0),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("review_images_review_idx").on(t.reviewId, t.sortOrder)],
 );

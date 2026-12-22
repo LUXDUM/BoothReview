@@ -1,7 +1,7 @@
 # DB 設計
 
 PostgreSQL 16。マイグレーションは drizzle-kit (`server/drizzle/`) で管理し、API 起動時に自動適用される。
-`0004_discord_oauth_login.sql` で匿名投稿から Discord ログイン制へ移行し、`0005_custom_name_reactions_images.sql` で表示名変更・絵文字リアクション・画像添付を追加した (どちらも手書きマイグレーション)。
+`0004_discord_oauth_login.sql` で匿名投稿から Discord ログイン制へ移行し、`0005_custom_name_reactions_images.sql` で表示名変更・絵文字リアクション・画像添付を追加し、`0006_review_images.sql` で添付画像を最大3枚にした (いずれも手書きマイグレーション)。
 
 ## テーブル
 
@@ -49,7 +49,6 @@ Discord OAuth (scope=identify) でログインしたユーザー。メールア�
 | author_hash | char(64) NULL | 旧匿名レビューの匿名IDハッシュ。新規投稿では NULL。APIには出さない |
 | rating | smallint NOT NULL | CHECK (1..5) |
 | body | text NOT NULL | CHECK (長さ 1..20000)。実運用上の範囲は .env (`MIN_/MAX_BODY_LEN`、初期 1 / 2000) |
-| image_path | text NULL | 添付画像の相対パス (ファイル名)。実ファイルは `IMAGE_DIR` 配下。APIには `imageUrl` として出す |
 | status | text NOT NULL DEFAULT 'published' | CHECK (`published` / `hidden` / `deleted`)。**物理削除はしない** |
 | hidden_reason | text NULL | `admin` / `auto_report` / NULL |
 | created_at / updated_at | timestamptz | |
@@ -60,6 +59,22 @@ Discord OAuth (scope=identify) でログインしたユーザー。メールア�
 - `INDEX (item_id, status, created_at)` — 一覧クエリ用
 - `INDEX (user_id, created_at)` — 自分のレビュー一覧用
 - `INDEX (shop, status, created_at)` — ショップ一覧用
+
+### `review_images`
+
+レビューの添付画像。1件につき最大3枚で、枚数上限はアプリ側で検証する。表示順は `sort_order` 昇順。
+
+| カラム | 型 | 説明 |
+|---|---|---|
+| id | bigserial PK | APIの `images[].id` / 画像URL (`/v1/images/<id>`) になる |
+| review_id | bigint NOT NULL FK → reviews.id (ON DELETE CASCADE) | |
+| path | text NOT NULL | 画像ファイルの相対パス (ファイル名)。実ファイルは `IMAGE_DIR` 配下。APIには出さない |
+| sort_order | integer NOT NULL DEFAULT 0 | 表示順 (CHECK `>= 0`) |
+| created_at | timestamptz | |
+
+- `INDEX (review_id, sort_order)`
+- `0006` で旧 `reviews.image_path` のデータを `sort_order=0` で移行してからカラムを落とす。実ファイルはそのまま使う
+- レビュー行自体は物理削除しないため、論理削除 (deleted) のときはアプリ側でこの行とファイルを全て消す。非表示 (hidden) の間は行とファイルを残し、配信だけ止める
 
 ### `reports`
 
@@ -128,21 +143,21 @@ ON CONFLICT (item_id) DO UPDATE
 
 ## 添付画像のファイル
 
-- 実ファイルは DB ではなく `IMAGE_DIR` (docker-compose では名前付きボリューム `review-images` を `/data/images` にマウント) に置く。ファイル名は推測困難なランダム名で、DB には相対パス (ファイル名) だけを保存する
-- 形式は png / jpeg / webp のみ、マジックバイトで判定し、上限は5MB
-- 差し替え・`removeImage`・レビュー削除 (本人 / 管理) では旧ファイルも削除し、`image_path` も消す。非表示 (hidden) の間は配信だけ止め、ファイルは残す
+- 実ファイルは DB ではなく `IMAGE_DIR` (docker-compose では名前付きボリューム `review-images` を `/data/images` にマウント) に置く。ファイル名は推測困難なランダム名で、DB (`review_images.path`) には相対パス (ファイル名) だけを保存する
+- 形式は png / jpeg / webp のみ、マジックバイトで判定する。1件に最大3枚、1枚あたり上限5MB
+- 再投稿での差し替え、編集で保持対象から外れた画像、レビュー削除 (本人 / 管理) では、対象ファイルと `review_images` の行を全て削除し、孤児を残さない。画像指定の無い再投稿では既存画像を維持する。非表示 (hidden) の間は配信だけ止め、ファイルは残す
 - DB の日次バックアップには画像ファイルは含まれない。ボリューム側も別に保全すること (docs/ops.md)
 
 ## マイグレーション
 
 - スキーマ変更は `server/src/db/schema.ts` を編集 → `npm run db:generate`(server/ 内)で SQL を生成
-- トリガー・CHECK・部分ユニークなど drizzle-kit が出力しないものは手書き SQL を追加している (`0001_review_checks_and_stats_trigger.sql`、`0004_discord_oauth_login.sql`、`0005_custom_name_reactions_images.sql`)。手書き分は `meta/_journal.json` への登録が必要で、snapshot は持たない (0004 / 0005 の snapshot は無い)
+- トリガー・CHECK・部分ユニークなど drizzle-kit が出力しないものは手書き SQL を追加している (`0001_review_checks_and_stats_trigger.sql`、`0004_discord_oauth_login.sql`、`0005_custom_name_reactions_images.sql`、`0006_review_images.sql`)。手書き分は `meta/_journal.json` への登録が必要で、snapshot は持たない (0004 / 0005 / 0006 の snapshot は無い)。`_journal.json` の `when` は前エントリより大きい値にする (小さいと適用済み環境で飛ばされる)
 - 適用は API コンテナ起動時 (drizzle `migrate()`)
 
 ## 保持方針 (個人情報)
 
 - Discord から取得・保存するのはユーザーID・ユーザー名・表示名・アバターURLのみ。メールアドレスは取得しない。公開APIに出すのは表示名 (カスタム表示名があればそちら) とアバターだけで、ユーザー名・ユーザーIDは管理APIでのみ出す
-- カスタム表示名・リアクション・添付画像も保存する。添付画像は公開中レビューのものだけ配信し、削除時にファイルも消す
+- カスタム表示名・リアクション・添付画像 (最大3枚) も保存する。添付画像は公開中レビューのものだけ配信し、削除時に行とファイルも消す
 - セッショントークン・ログインコード・OAuth state はハッシュのみ保存する
 - IP: 永続保存しない (レート制限のメモリカウンタのみ)
 - 旧匿名レビューは作者を「匿名ユーザー（旧）」として保持する。旧ハッシュはAPIレスポンスに出さない

@@ -1,10 +1,11 @@
-import { and, asc, avg, count, desc, eq, ilike, inArray, or, sql } from "drizzle-orm";
+import { and, asc, avg, count, desc, eq, ilike, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { NodePgDatabase } from "drizzle-orm/node-postgres";
 import {
   authorBlocks,
   loginCodes,
   oauthStates,
   reports,
+  reviewImages,
   reviewReactions,
   reviewStats,
   reviews,
@@ -17,6 +18,7 @@ import {
   type AuthorBlockRecord,
   type ReactionEmoji,
   type ReactionSummary,
+  type ReviewImageRecord,
   type ReviewRecord,
   type ReviewRepository,
   type ReviewSort,
@@ -35,7 +37,6 @@ type Row = {
   authorHash: string | null;
   rating: number;
   body: string;
-  imagePath: string | null;
   status: string;
   hiddenReason: string | null;
   createdAt: Date;
@@ -47,7 +48,10 @@ type Row = {
   authorAvatarUrl: string | null;
 };
 
-function toRecord(row: Row | undefined | null): ReviewRecord | null {
+/** 画像を付ける前のレビュー。images は attachImages で後付けする */
+type BaseRecord = Omit<ReviewRecord, "images">;
+
+function toRecord(row: Row | undefined | null): BaseRecord | null {
   if (!row) return null;
   return {
     id: Number(row.id),
@@ -69,7 +73,6 @@ function toRecord(row: Row | undefined | null): ReviewRecord | null {
           },
     rating: row.rating,
     body: row.body,
-    imagePath: row.imagePath ?? null,
     shop: row.shop ?? null,
     status: row.status as ReviewStatus,
     hiddenReason: row.hiddenReason,
@@ -126,7 +129,6 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
         authorHash: reviews.authorHash,
         rating: reviews.rating,
         body: reviews.body,
-        imagePath: reviews.imagePath,
         status: reviews.status,
         hiddenReason: reviews.hiddenReason,
         createdAt: reviews.createdAt,
@@ -139,6 +141,40 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
       })
       .from(reviews)
       .leftJoin(users, eq(reviews.userId, users.id));
+  }
+
+  /** レビュー群に添付画像 (sort_order 順) をまとめて付ける */
+  async function attachImages<R extends { id: number }>(
+    records: R[],
+  ): Promise<Array<R & { images: ReviewImageRecord[] }>> {
+    if (records.length === 0) return [];
+    const rows = await db
+      .select()
+      .from(reviewImages)
+      .where(
+        inArray(
+          reviewImages.reviewId,
+          records.map((r) => r.id),
+        ),
+      )
+      .orderBy(asc(reviewImages.sortOrder), asc(reviewImages.id));
+    const byReview = new Map<number, ReviewImageRecord[]>();
+    for (const row of rows) {
+      const reviewId = Number(row.reviewId);
+      if (!byReview.has(reviewId)) byReview.set(reviewId, []);
+      byReview.get(reviewId)!.push({
+        id: Number(row.id),
+        path: row.path,
+        sortOrder: row.sortOrder,
+      });
+    }
+    return records.map((r) => ({ ...r, images: byReview.get(r.id) ?? [] }));
+  }
+
+  async function attachOne(record: BaseRecord | null): Promise<ReviewRecord | null> {
+    if (!record) return null;
+    const [withImages] = await attachImages([record]);
+    return withImages!;
   }
 
   const repo: ReviewRepository = {
@@ -266,15 +302,23 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
         .offset((page - 1) * perPage);
       const totalRows = await db.select({ total: count() }).from(reviews).where(where);
       return {
-        items: rows.map((r) => toRecord(r)!),
+        items: await attachImages(rows.map((r) => toRecord(r)!)),
         total: Number(totalRows[0]?.total ?? 0),
       };
     },
 
     // --- レビュー ---
 
-    async listPublishedReviews(itemId, page, perPage, sort = "newest") {
-      const where = and(eq(reviews.itemId, itemId), eq(reviews.status, "published"));
+    async listPublishedReviews(itemId, page, perPage, sort = "newest", excludeUserId = null) {
+      // 自分のレビューを除く場合も、旧匿名レビュー (user_id が null) は残す
+      const where =
+        excludeUserId === null || excludeUserId === undefined
+          ? and(eq(reviews.itemId, itemId), eq(reviews.status, "published"))
+          : and(
+              eq(reviews.itemId, itemId),
+              eq(reviews.status, "published"),
+              or(isNull(reviews.userId), ne(reviews.userId, excludeUserId)),
+            );
       const rows = await selectReviews()
         .where(where)
         .orderBy(...reviewOrderBy(sort))
@@ -282,7 +326,7 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
         .offset((page - 1) * perPage);
       const totalRows = await db.select({ total: count() }).from(reviews).where(where);
       return {
-        items: rows.map((r) => toRecord(r)!),
+        items: await attachImages(rows.map((r) => toRecord(r)!)),
         total: Number(totalRows[0]?.total ?? 0),
       };
     },
@@ -330,7 +374,7 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
         .offset((page - 1) * perPage);
       const totalRows = await db.select({ total: count() }).from(reviews).where(where);
       return {
-        items: rows.map((r) => toRecord(r)!),
+        items: await attachImages(rows.map((r) => toRecord(r)!)),
         total: Number(totalRows[0]?.total ?? 0),
       };
     },
@@ -339,63 +383,84 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
       const rows = await selectReviews()
         .where(and(eq(reviews.itemId, itemId), eq(reviews.userId, userId)))
         .limit(1);
-      return toRecord(rows[0]);
+      return attachOne(toRecord(rows[0]));
     },
 
-    async upsertReview({ itemId, userId, rating, body, shop, imagePath }) {
-      // 更新/新規どちらかを返すため、まず既存を探す (レース時は後段で仕上げる)
-      const existing = await repo.findReviewByUser(itemId, userId);
-      if (existing) {
+    async upsertReview({ itemId, userId, rating, body, shop, imagePaths }) {
+      // 既存レビューの更新。画像指定があれば全て差し替え、外れた旧パスを返す
+      const updateExisting = async (existing: ReviewRecord) => {
         // ユーザー自身の削除 (deleted) からの再投稿は「新規投稿」として復活させる。
         // 管理者/通報による hidden は復活させない。
         const revive = existing.status === "deleted";
-        await db
-          .update(reviews)
-          .set({
-            rating,
-            body,
-            updatedAt: new Date(),
-            ...(revive ? { status: "published" as const, hiddenReason: null } : {}),
-            // ショップは指定があったときだけ更新 (旧データの紐付けを消さない)
-            ...(shop !== undefined ? { shop } : {}),
-            // 画像も指定があったときだけ更新 (null は削除)
-            ...(imagePath !== undefined ? { imagePath } : {}),
-          })
-          .where(eq(reviews.id, existing.id));
-        return { review: (await repo.getReview(existing.id))!, created: false };
-      }
+        const removedImagePaths = await db.transaction(async (tx) => {
+          await tx
+            .update(reviews)
+            .set({
+              rating,
+              body,
+              updatedAt: new Date(),
+              ...(revive ? { status: "published" as const, hiddenReason: null } : {}),
+              // ショップは指定があったときだけ更新 (旧データの紐付けを消さない)
+              ...(shop !== undefined ? { shop } : {}),
+            })
+            .where(eq(reviews.id, existing.id));
+          if (imagePaths === undefined) return [];
+          const deleted = await tx
+            .delete(reviewImages)
+            .where(eq(reviewImages.reviewId, existing.id))
+            .returning({ path: reviewImages.path });
+          if (imagePaths.length > 0) {
+            await tx.insert(reviewImages).values(
+              imagePaths.map((path, i) => ({
+                reviewId: existing.id,
+                path,
+                sortOrder: i,
+              })),
+            );
+          }
+          // 同じパスを付け直した場合はファイルを消さない
+          return deleted.map((d) => d.path).filter((path) => !imagePaths.includes(path));
+        });
+        return {
+          review: (await repo.getReview(existing.id))!,
+          created: false,
+          removedImagePaths,
+        };
+      };
+
+      // 更新/新規どちらかを返すため、まず既存を探す (レース時は後段で仕上げる)
+      const existing = await repo.findReviewByUser(itemId, userId);
+      if (existing) return updateExisting(existing);
       try {
-        const inserted = await db
-          .insert(reviews)
-          .values({
-            itemId,
-            userId,
-            rating,
-            body,
-            imagePath: imagePath ?? null,
-            ...(shop !== undefined ? { shop } : {}),
-          })
-          .returning({ id: reviews.id });
-        return { review: (await repo.getReview(inserted[0]!.id))!, created: true };
+        const reviewId = await db.transaction(async (tx) => {
+          const inserted = await tx
+            .insert(reviews)
+            .values({
+              itemId,
+              userId,
+              rating,
+              body,
+              ...(shop !== undefined ? { shop } : {}),
+            })
+            .returning({ id: reviews.id });
+          const id = Number(inserted[0]!.id);
+          if (imagePaths && imagePaths.length > 0) {
+            await tx.insert(reviewImages).values(
+              imagePaths.map((path, i) => ({ reviewId: id, path, sortOrder: i })),
+            );
+          }
+          return id;
+        });
+        return {
+          review: (await repo.getReview(reviewId))!,
+          created: true,
+          removedImagePaths: [],
+        };
       } catch (e) {
         // 部分ユニーク (item_id, user_id) の競合: 同一ユーザーの同時投稿 → 更新に寄せる
         if (isUniqueViolation(e)) {
           const again = await repo.findReviewByUser(itemId, userId);
-          if (again) {
-            const reviveAgain = again.status === "deleted";
-            await db
-              .update(reviews)
-              .set({
-                rating,
-                body,
-                updatedAt: new Date(),
-                ...(reviveAgain ? { status: "published" as const, hiddenReason: null } : {}),
-                ...(shop !== undefined ? { shop } : {}),
-                ...(imagePath !== undefined ? { imagePath } : {}),
-              })
-              .where(eq(reviews.id, again.id));
-            return { review: (await repo.getReview(again.id))!, created: false };
-          }
+          if (again) return updateExisting(again);
         }
         throw e;
       }
@@ -403,37 +468,109 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
 
     async getReview(id) {
       const rows = await selectReviews().where(eq(reviews.id, id)).limit(1);
-      return toRecord(rows[0]);
+      return attachOne(toRecord(rows[0]));
+    },
+
+    async getReviewImage(imageId) {
+      const rows = await db
+        .select({
+          id: reviewImages.id,
+          reviewId: reviewImages.reviewId,
+          path: reviewImages.path,
+          reviewStatus: reviews.status,
+        })
+        .from(reviewImages)
+        .innerJoin(reviews, eq(reviewImages.reviewId, reviews.id))
+        .where(eq(reviewImages.id, imageId))
+        .limit(1);
+      const row = rows[0];
+      if (!row) return null;
+      return {
+        id: Number(row.id),
+        reviewId: Number(row.reviewId),
+        path: row.path,
+        reviewStatus: row.reviewStatus as ReviewStatus,
+      };
     },
 
     async updateOwnReview(id, userId, patch) {
       const review = await repo.getReview(id);
-      if (!review) return { found: false, owned: false, review: null };
-      if (review.userId !== userId) return { found: true, owned: false, review: null };
+      if (!review) return { found: false, owned: false, review: null, removedImagePaths: [] };
+      if (review.userId !== userId) {
+        return { found: true, owned: false, review: null, removedImagePaths: [] };
+      }
       const set: {
         rating?: number;
         body?: string;
         shop?: string;
-        imagePath?: string | null;
         updatedAt: Date;
       } = { updatedAt: new Date() };
       if (patch.rating !== undefined) set.rating = patch.rating;
       if (patch.body !== undefined) set.body = patch.body;
       if (patch.shop !== undefined) set.shop = patch.shop;
-      if (patch.imagePath !== undefined) set.imagePath = patch.imagePath;
-      await db.update(reviews).set(set).where(eq(reviews.id, id));
-      return { found: true, owned: true, review: await repo.getReview(id) };
+      const removedImagePaths = await db.transaction(async (tx) => {
+        await tx.update(reviews).set(set).where(eq(reviews.id, id));
+        if (patch.images === undefined) return [];
+        const current = await tx
+          .select()
+          .from(reviewImages)
+          .where(eq(reviewImages.reviewId, id))
+          .orderBy(asc(reviewImages.sortOrder), asc(reviewImages.id));
+        const keepIds = new Set(patch.images.keepImageIds);
+        const kept = current.filter((r) => keepIds.has(Number(r.id)));
+        const removed = current.filter((r) => !keepIds.has(Number(r.id)));
+        if (removed.length > 0) {
+          await tx.delete(reviewImages).where(
+            inArray(
+              reviewImages.id,
+              removed.map((r) => r.id),
+            ),
+          );
+        }
+        // 保持分を先頭から振り直し、新規分を後ろに付ける
+        for (let i = 0; i < kept.length; i++) {
+          if (kept[i]!.sortOrder !== i) {
+            await tx
+              .update(reviewImages)
+              .set({ sortOrder: i })
+              .where(eq(reviewImages.id, kept[i]!.id));
+          }
+        }
+        if (patch.images.newImagePaths.length > 0) {
+          await tx.insert(reviewImages).values(
+            patch.images.newImagePaths.map((path, i) => ({
+              reviewId: id,
+              path,
+              sortOrder: kept.length + i,
+            })),
+          );
+        }
+        return removed.map((r) => r.path);
+      });
+      return {
+        found: true,
+        owned: true,
+        review: await repo.getReview(id),
+        removedImagePaths,
+      };
     },
 
     async deleteOwnReview(id, userId) {
       const review = await repo.getReview(id);
-      if (!review) return { found: false, owned: false, imagePath: null };
-      if (review.userId !== userId) return { found: true, owned: false, imagePath: null };
-      await db
-        .update(reviews)
-        .set({ status: "deleted", imagePath: null, updatedAt: new Date() })
-        .where(eq(reviews.id, id));
-      return { found: true, owned: true, imagePath: review.imagePath };
+      if (!review) return { found: false, owned: false, imagePaths: [] };
+      if (review.userId !== userId) return { found: true, owned: false, imagePaths: [] };
+      const imagePaths = await db.transaction(async (tx) => {
+        await tx
+          .update(reviews)
+          .set({ status: "deleted", updatedAt: new Date() })
+          .where(eq(reviews.id, id));
+        const deleted = await tx
+          .delete(reviewImages)
+          .where(eq(reviewImages.reviewId, id))
+          .returning({ path: reviewImages.path });
+        return deleted.map((d) => d.path);
+      });
+      return { found: true, owned: true, imagePaths };
     },
 
     async toggleReaction(reviewId, userId, emoji) {
@@ -521,17 +658,20 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
     },
 
     async setStatus(reviewId, status, hiddenReason) {
-      const updated = await db
-        .update(reviews)
-        .set({
-          status,
-          hiddenReason,
-          updatedAt: new Date(),
-          ...(status === "deleted" ? { imagePath: null } : {}),
-        })
-        .where(eq(reviews.id, reviewId))
-        .returning({ id: reviews.id });
-      return updated.length > 0;
+      return db.transaction(async (tx) => {
+        const updated = await tx
+          .update(reviews)
+          .set({ status, hiddenReason, updatedAt: new Date() })
+          .where(eq(reviews.id, reviewId))
+          .returning({ id: reviews.id });
+        if (updated.length === 0) return { ok: false, removedImagePaths: [] };
+        if (status !== "deleted") return { ok: true, removedImagePaths: [] };
+        const deleted = await tx
+          .delete(reviewImages)
+          .where(eq(reviewImages.reviewId, reviewId))
+          .returning({ path: reviewImages.path });
+        return { ok: true, removedImagePaths: deleted.map((d) => d.path) };
+      });
     },
 
     async adminListReviews({ status, itemId, query, authorQuery, order, page, perPage }) {
@@ -561,7 +701,6 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
           authorHash: reviews.authorHash,
           rating: reviews.rating,
           body: reviews.body,
-          imagePath: reviews.imagePath,
           status: reviews.status,
           hiddenReason: reviews.hiddenReason,
           createdAt: reviews.createdAt,
@@ -589,10 +728,12 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
         .leftJoin(users, eq(reviews.userId, users.id))
         .where(where);
       return {
-        items: rows.map((r) => ({
-          ...toRecord(r)!,
-          reportCount: Number(r.reportCount),
-        })),
+        items: await attachImages(
+          rows.map((r) => ({
+            ...toRecord(r)!,
+            reportCount: Number(r.reportCount),
+          })),
+        ),
         total: Number(totalRows[0]?.total ?? 0),
       };
     },
@@ -642,7 +783,6 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
           authorHash: reviews.authorHash,
           rating: reviews.rating,
           body: reviews.body,
-          imagePath: reviews.imagePath,
           status: reviews.status,
           hiddenReason: reviews.hiddenReason,
           createdAt: reviews.createdAt,
@@ -658,9 +798,11 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
         .leftJoin(users, eq(reviews.userId, users.id))
         .orderBy(sql`${REPORT_COUNT_SQL} desc`, desc(reviews.id))
         .limit(10);
-      const topReported = topRows
-        .map((r) => ({ ...toRecord(r)!, reportCount: Number(r.reportCount) }))
-        .filter((r) => r.reportCount > 0);
+      const topReported = await attachImages(
+        topRows
+          .map((r) => ({ ...toRecord(r)!, reportCount: Number(r.reportCount) }))
+          .filter((r) => r.reportCount > 0),
+      );
 
       // --- 直近30日の日次投稿数 (ゼロ埋め) ---
       const trendRows = await db.execute(
@@ -705,7 +847,7 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
         const tRows = await db.execute(
           sql`SELECT c.relname AS table, pg_total_relation_size(c.oid)::bigint AS bytes
               FROM pg_class c
-              WHERE c.relname IN ('reviews', 'reports', 'review_stats', 'users', 'sessions', 'review_reactions') AND c.relkind = 'r'`,
+              WHERE c.relname IN ('reviews', 'reports', 'review_stats', 'users', 'sessions', 'review_reactions', 'review_images') AND c.relkind = 'r'`,
         );
         tableSizes = (tRows.rows as Array<{ table: string; bytes: string | number }>).map((r) => ({
           table: String(r.table),

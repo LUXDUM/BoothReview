@@ -55,6 +55,13 @@ export type ReactionSummary = {
 /** レビュー一覧の並び順。同評価内は新しい順 */
 export type ReviewSort = "newest" | "rating_desc" | "rating_asc";
 
+/** 添付画像1枚。path は相対パス (ファイル名) で、APIには出さない */
+export type ReviewImageRecord = {
+  id: number;
+  path: string;
+  sortOrder: number;
+};
+
 export type ReviewRecord = {
   id: number;
   itemId: number;
@@ -65,8 +72,8 @@ export type ReviewRecord = {
   author: AuthorInfo;
   rating: number;
   body: string;
-  /** 画像ファイルの相対パス (ファイル名)。無ければ null。APIには imageUrl として出す */
-  imagePath: string | null;
+  /** 添付画像 (sort_order 順、最大3枚)。APIには images / imageUrls として出す */
+  images: ReviewImageRecord[];
   /** 投稿元URLから採取したショップのサブドメイン (未記録なら null / undefined) */
   shop?: string | null;
   status: ReviewStatus;
@@ -77,7 +84,13 @@ export type ReviewRecord = {
 
 export type Summary = { reviewCount: number; ratingSum: number };
 
-export type OwnLookup = { found: boolean; owned: boolean; review: ReviewRecord | null };
+export type OwnLookup = {
+  found: boolean;
+  owned: boolean;
+  review: ReviewRecord | null;
+  /** 編集で外れた画像の相対パス (ファイル削除用)。画像変更が無ければ空 */
+  removedImagePaths: string[];
+};
 
 /** 投稿禁止 (BAN) の記録。管理ダッシュボードの一覧と解除に使う */
 export type AuthorBlockRecord = {
@@ -150,12 +163,17 @@ export type ReviewRepository = {
 
   // --- レビュー ---
 
-  /** 公開中レビューの一覧。sort 未指定は新しい順 */
+  /**
+   * 公開中レビューの一覧。sort 未指定は新しい順。
+   * excludeUserId を渡すと、そのユーザーのレビューを items と total の両方から除く
+   * (自分のレビューを myReview として別枠で返すため。旧匿名レビューは除かれない)。
+   */
   listPublishedReviews(
     itemId: number,
     page: number,
     perPage: number,
     sort?: ReviewSort,
+    excludeUserId?: number | null,
   ): Promise<{ items: ReviewRecord[]; total: number }>;
 
   /** 公開中レビューの集計 (集計テーブルから O(1) で読む) */
@@ -189,11 +207,20 @@ export type ReviewRepository = {
     body: string;
     /** 投稿元のショップサブドメイン (指定時のみ更新)。ショップ集計に使用 */
     shop?: string | undefined;
-    /** 画像の相対パス。未指定は既存を維持、null は削除、文字列は差し替え */
-    imagePath?: string | null | undefined;
-  }): Promise<{ review: ReviewRecord; created: boolean }>;
+    /**
+     * 画像の相対パス一覧 (保存済みファイル、最大3枚)。
+     * 未指定は既存画像を維持し、指定時は既存を全て差し替える (空配列は全削除)。
+     * 差し替えで外れた旧画像は removedImagePaths で返し、呼び出し側がファイルを消す。
+     */
+    imagePaths?: string[] | undefined;
+  }): Promise<{ review: ReviewRecord; created: boolean; removedImagePaths: string[] }>;
 
   getReview(id: number): Promise<ReviewRecord | null>;
+
+  /** 画像1枚を引く。配信可否の判定用に、付いているレビューの status も返す */
+  getReviewImage(
+    imageId: number,
+  ): Promise<{ id: number; reviewId: number; path: string; reviewStatus: ReviewStatus } | null>;
 
   updateOwnReview(
     id: number,
@@ -202,19 +229,25 @@ export type ReviewRepository = {
       rating?: number | undefined;
       body?: string | undefined;
       shop?: string | undefined;
-      /** 画像の相対パス。未指定は維持、null は削除、文字列は差し替え */
-      imagePath?: string | null | undefined;
+      /**
+       * 画像の編集。未指定は既存を全て維持する。
+       * 指定時は keepImageIds の既存画像だけを残し (並びは既存の sort_order 順)、
+       * newImagePaths を後ろに追加する。外れた画像は removedImagePaths で返す。
+       */
+      images?:
+        | { keepImageIds: number[]; newImagePaths: string[] }
+        | undefined;
     },
   ): Promise<OwnLookup>;
 
   /**
-   * 自分のレビューを論理削除し、画像パスも消す。
-   * 戻り値の imagePath は削除前に付いていた画像 (ファイル削除用)。
+   * 自分のレビューを論理削除し、添付画像の行も消す。
+   * 戻り値の imagePaths は削除前に付いていた画像 (ファイル削除用)。
    */
   deleteOwnReview(
     id: number,
     userId: number,
-  ): Promise<{ found: boolean; owned: boolean; imagePath: string | null }>;
+  ): Promise<{ found: boolean; owned: boolean; imagePaths: string[] }>;
 
   /** リアクションを付け外しする。付けた直後なら true、外した直後なら false */
   toggleReaction(reviewId: number, userId: number, emoji: ReactionEmoji): Promise<boolean>;
@@ -236,9 +269,14 @@ export type ReviewRepository = {
 
   /**
    * 管理者操作 / 自動非表示: status の変更 (物理削除はしない)。
-   * deleted にすると画像パスも消す (ファイルは呼び出し側で消す)。
+   * deleted にすると添付画像の行も消し、その相対パスを removedImagePaths で返す
+   * (ファイルは呼び出し側で消す)。hidden では画像を残す (配信だけ止める)。
    */
-  setStatus(reviewId: number, status: ReviewStatus, hiddenReason: string | null): Promise<boolean>;
+  setStatus(
+    reviewId: number,
+    status: ReviewStatus,
+    hiddenReason: string | null,
+  ): Promise<{ ok: boolean; removedImagePaths: string[] }>;
 
   /** 管理用一覧 (status / itemId / 本文検索 / 作者検索 / 並び順で絞り込み, 通報数付き) */
   adminListReviews(filter: AdminListFilter): Promise<{ items: Array<ReviewRecord & { reportCount: number }>; total: number }>;

@@ -31,6 +31,7 @@ import {
 import {
   IMAGE_CONTENT_TYPE,
   MAX_IMAGE_BYTES,
+  MAX_REVIEW_IMAGES,
   deleteImage,
   detectImageType,
   resolveImagePath,
@@ -51,8 +52,8 @@ const HOUR_MS = 60 * 60 * 1000;
 const MINUTE_MS = 60 * 1000;
 const FIVE_MIN_MS = 5 * 60 * 1000;
 const MAX_BODY_BYTES = 64 * 1024;
-/** 画像付き投稿の上限。画像5MBに multipart の付随分を足した値 */
-const MAX_UPLOAD_BYTES = MAX_IMAGE_BYTES + 128 * 1024;
+/** 画像付き投稿の上限。画像3枚分 (各5MB) に multipart の付随分を足した値 */
+const MAX_UPLOAD_BYTES = MAX_REVIEW_IMAGES * MAX_IMAGE_BYTES + 128 * 1024;
 const OAUTH_STATE_TTL_MS = 10 * MINUTE_MS;
 const LOGIN_CODE_TTL_MS = 5 * MINUTE_MS;
 const SESSION_TTL_MS = 30 * 24 * HOUR_MS;
@@ -80,23 +81,28 @@ type PublicReview = {
   author: { displayName: string; avatarUrl: string | null };
   rating: number;
   body: string;
-  imageUrl: string | null;
+  /** 添付画像 (表示順)。編集時の keepImageIds にはここの id を使う */
+  images: Array<{ id: number; url: string }>;
+  /** images の url だけの一覧 (表示用) */
+  imageUrls: string[];
   reactions: ReactionSummary[];
   createdAt: string;
   updatedAt: string;
 };
 
-function imageUrlOf(r: ReviewRecord): string | null {
-  return r.imagePath ? `/v1/images/${r.id}` : null;
+function imagesOf(r: ReviewRecord): Array<{ id: number; url: string }> {
+  return r.images.map((image) => ({ id: image.id, url: `/v1/images/${image.id}` }));
 }
 
 function toPublic(r: ReviewRecord, reactions: ReactionSummary[] = []): PublicReview {
+  const images = imagesOf(r);
   return {
     id: r.id,
     author: { displayName: r.author.displayName, avatarUrl: r.author.avatarUrl },
     rating: r.rating,
     body: r.body,
-    imageUrl: imageUrlOf(r),
+    images,
+    imageUrls: images.map((image) => image.url),
     reactions,
     createdAt: r.createdAt.toISOString(),
     updatedAt: r.updatedAt.toISOString(),
@@ -125,7 +131,8 @@ function toAdminReview(
     author: r.author,
     rating: r.rating,
     body: r.body,
-    imageUrl: imageUrlOf(r),
+    images: imagesOf(r),
+    imageUrls: imagesOf(r).map((image) => image.url),
     reactions,
     status: r.status,
     hiddenReason: r.hiddenReason,
@@ -236,7 +243,7 @@ export function createApp(deps: AppDeps): Hono {
         new Response(
           JSON.stringify(
             isUpload
-              ? errorBody("PAYLOAD_TOO_LARGE", "image must be at most 5MB")
+              ? errorBody("PAYLOAD_TOO_LARGE", "each image must be at most 5MB")
               : errorBody("VALIDATION_ERROR", "request body too large"),
           ),
           {
@@ -389,20 +396,14 @@ export function createApp(deps: AppDeps): Hono {
     rating?: number | undefined;
     body?: string | undefined;
     shop?: string | undefined;
-    image: UploadedImage | null;
-    removeImage: boolean;
+    /** 新規に送られた画像 (multipart の image フィールド、最大3枚) */
+    images: UploadedImage[];
+    /**
+     * 編集時に保持する既存画像ID (multipart の keepImageIds)。
+     * undefined はフィールド自体が無く既存を全て保持、空配列は全削除。
+     */
+    keepImageIds: number[] | undefined;
   };
-
-  function parseRemoveImage(value: unknown): boolean {
-    if (value === undefined || value === null || value === "") return false;
-    if (typeof value === "boolean") return value;
-    if (typeof value === "string") {
-      const v = value.trim().toLowerCase();
-      if (["true", "1", "yes"].includes(v)) return true;
-      if (["false", "0", "no"].includes(v)) return false;
-    }
-    throw Errors.validation("removeImage must be a boolean");
-  }
 
   async function readUploadedImage(value: unknown): Promise<UploadedImage | null> {
     if (value === undefined || value === null || value === "") return null;
@@ -413,22 +414,67 @@ export function createApp(deps: AppDeps): Hono {
     // ファイル未選択のフォームは空ファイルで来るので、無しとして扱う
     if (file.size === 0 && (file.name === "" || file.name === undefined)) return null;
     if (file.size > MAX_IMAGE_BYTES) {
-      throw Errors.payloadTooLarge("image must be at most 5MB");
+      throw Errors.payloadTooLarge("each image must be at most 5MB");
     }
     const bytes = new Uint8Array(
       await (file.arrayBuffer as () => Promise<ArrayBuffer>)(),
     );
     if (bytes.byteLength > MAX_IMAGE_BYTES) {
-      throw Errors.payloadTooLarge("image must be at most 5MB");
+      throw Errors.payloadTooLarge("each image must be at most 5MB");
     }
     const type = detectImageType(bytes);
     if (!type) throw Errors.validation("image must be png, jpeg or webp");
     return { bytes, type };
   }
 
+  /** image フィールド (単体でも複数でも来る) を検証済み画像の一覧にする */
+  async function readUploadedImages(value: unknown): Promise<UploadedImage[]> {
+    const values = value === undefined ? [] : Array.isArray(value) ? value : [value];
+    // 空ファイル (未選択) は枚数に数えない
+    const files = values.filter((v) => {
+      if (v === undefined || v === null || v === "") return false;
+      const file = v as { size?: unknown; name?: unknown };
+      return !(file.size === 0 && (file.name === "" || file.name === undefined));
+    });
+    if (files.length > MAX_REVIEW_IMAGES) {
+      throw Errors.validation(`images must be at most ${MAX_REVIEW_IMAGES}`);
+    }
+    const images: UploadedImage[] = [];
+    for (const file of files) {
+      const image = await readUploadedImage(file);
+      if (image) images.push(image);
+    }
+    return images;
+  }
+
+  /** keepImageIds (カンマ区切り文字列) を画像IDの一覧にする。フィールドが無ければ undefined */
+  function parseKeepImageIds(value: unknown): number[] | undefined {
+    if (value === undefined) return undefined;
+    // 同名フィールドが複数来た場合はカンマでつないで同じ扱いにする
+    const raw = Array.isArray(value) ? value.join(",") : value;
+    if (typeof raw !== "string") {
+      throw Errors.validation("keepImageIds must be a comma-separated string");
+    }
+    if (raw.trim() === "") return [];
+    const ids: number[] = [];
+    for (const part of raw.split(",")) {
+      const trimmed = part.trim();
+      if (!/^\d+$/.test(trimmed)) {
+        throw Errors.validation("keepImageIds must be a comma-separated string of image ids");
+      }
+      const id = Number(trimmed);
+      if (!Number.isSafeInteger(id) || id <= 0) {
+        throw Errors.validation("keepImageIds must be a comma-separated string of image ids");
+      }
+      if (!ids.includes(id)) ids.push(id);
+    }
+    return ids;
+  }
+
   /**
    * 投稿・編集の入力を読む。JSON と multipart/form-data の両方を受け付ける。
-   * multipart では rating / body / shop / removeImage が文字列、image がファイル。
+   * multipart では rating / body / shop / keepImageIds が文字列、image がファイル (複数可)。
+   * JSON では画像を変更できない (image / keepImageIds は無視する)。
    */
   async function parseReviewInput(
     c: unknown,
@@ -436,15 +482,18 @@ export function createApp(deps: AppDeps): Hono {
   ): Promise<ReviewInput> {
     const contentType = asReq(c).req.header("content-type") ?? "";
     const raw: Record<string, unknown> = {};
-    let image: UploadedImage | null = null;
-    let removeImage = false;
+    let images: UploadedImage[] = [];
+    let keepImageIds: number[] | undefined;
 
     if (contentType.includes("multipart/form-data")) {
       let form: Record<string, unknown>;
       try {
+        // all: true で同名フィールド (image の複数送信) を配列で受け取る
         form = await (
-          c as { req: { parseBody(): Promise<Record<string, unknown>> } }
-        ).req.parseBody();
+          c as {
+            req: { parseBody(options: { all: boolean }): Promise<Record<string, unknown>> };
+          }
+        ).req.parseBody({ all: true });
       } catch {
         throw Errors.validation("request body must be valid multipart/form-data");
       }
@@ -456,8 +505,9 @@ export function createApp(deps: AppDeps): Hono {
       if (form.body !== undefined) raw.body = form.body;
       if (typeof form.shop === "string" && form.shop.trim() !== "") raw.shop = form.shop;
       else if (form.shop !== undefined && form.shop !== "") raw.shop = form.shop;
-      removeImage = parseRemoveImage(form.removeImage);
-      image = await readUploadedImage(form.image);
+      images = await readUploadedImages(form.image);
+      // keepImageIds は編集でのみ意味を持つ (投稿では無視する)
+      if (mode === "patch") keepImageIds = parseKeepImageIds(form.keepImageIds);
     } else {
       const json = await readJson(c as { req: { json(): Promise<unknown> } });
       if (typeof json !== "object" || json === null || Array.isArray(json)) {
@@ -467,11 +517,7 @@ export function createApp(deps: AppDeps): Hono {
       if (obj.rating !== undefined) raw.rating = obj.rating;
       if (obj.body !== undefined) raw.body = obj.body;
       if (obj.shop !== undefined) raw.shop = obj.shop;
-      removeImage = parseRemoveImage(obj.removeImage);
     }
-
-    // 画像の差し替えと削除が同時なら、差し替えを優先する
-    if (image) removeImage = false;
 
     if (mode === "post") {
       const input = parseWith(
@@ -482,7 +528,7 @@ export function createApp(deps: AppDeps): Hono {
         }),
         raw,
       );
-      return { ...input, image, removeImage };
+      return { ...input, images, keepImageIds };
     }
     const input = parseWith(
       z
@@ -496,16 +542,43 @@ export function createApp(deps: AppDeps): Hono {
             v.rating !== undefined ||
             v.body !== undefined ||
             v.shop !== undefined ||
-            image !== null ||
-            removeImage,
+            images.length > 0 ||
+            keepImageIds !== undefined,
           {
             message:
-              "at least one of rating, body, shop, image or removeImage is required",
+              "at least one of rating, body, shop, image or keepImageIds is required",
           },
         ),
       raw,
     );
-    return { ...input, image, removeImage };
+    return { ...input, images, keepImageIds };
+  }
+
+  /** 画像ファイルをまとめて消す。1件失敗しても残りは消し、最初のエラーを投げる */
+  async function deleteImages(paths: string[]): Promise<void> {
+    let firstError: unknown;
+    for (const path of paths) {
+      try {
+        await deleteImage(config.imageDir, path);
+      } catch (e) {
+        firstError ??= e;
+      }
+    }
+    if (firstError) throw firstError;
+  }
+
+  /** 検証済み画像を保存し、相対パスの一覧を返す。途中失敗時は保存済み分を消す */
+  async function saveImages(images: UploadedImage[]): Promise<string[]> {
+    const paths: string[] = [];
+    try {
+      for (const image of images) {
+        paths.push(await saveImage(config.imageDir, image.bytes, image.type));
+      }
+    } catch (e) {
+      await deleteImages(paths).catch(() => undefined);
+      throw e;
+    }
+    return paths;
   }
 
   /**
@@ -709,9 +782,25 @@ export function createApp(deps: AppDeps): Hono {
     const { page, perPage } = pageParams(c);
     const sort = sortParam(c);
     const viewer = await optionalUser(c);
-    const { items, total } = await repo.listPublishedReviews(itemId, page, perPage, sort);
+    // ログイン中は自分の公開レビューを myReview として別枠で返し、
+    // reviews / total からは除く (ページングを崩さないため。どのページでも返す)。
+    // 未ログイン・無効トークン・自分のレビューが無い/非公開/削除済みなら myReview は null。
+    const mine = viewer ? await repo.findReviewByUser(itemId, viewer.id) : null;
+    const myReviewRecord = mine && mine.status === "published" ? mine : null;
+    const { items, total } = await repo.listPublishedReviews(
+      itemId,
+      page,
+      perPage,
+      sort,
+      myReviewRecord && viewer ? viewer.id : null,
+    );
+    const publicItems = await toPublicList(
+      myReviewRecord ? [...items, myReviewRecord] : items,
+      viewer?.id ?? null,
+    );
     const payload = {
-      reviews: await toPublicList(items, viewer?.id ?? null),
+      reviews: publicItems.slice(0, items.length),
+      myReview: myReviewRecord ? publicItems[items.length]! : null,
       page,
       perPage,
       total,
@@ -836,15 +925,11 @@ export function createApp(deps: AppDeps): Hono {
     // 本文の機械的スパム判定 (URL 数上限) は更新時も適用する
     assertBodyAllowed(input.body!);
 
-    // 画像は検証と制限を通った後で保存する。失敗したら新しいファイルを残さない
-    const oldImagePath = existing?.imagePath ?? null;
-    let newImagePath: string | null | undefined;
-    if (input.image) {
-      newImagePath = await saveImage(config.imageDir, input.image.bytes, input.image.type);
-    } else if (input.removeImage) {
-      newImagePath = null;
-    }
-    let result: { review: ReviewRecord; created: boolean };
+    // 画像は検証と制限を通った後で保存する。失敗したら新しいファイルを残さない。
+    // 画像の指定が無い再投稿では既存画像をそのまま残し、指定があれば全て差し替える
+    const newImagePaths =
+      input.images.length > 0 ? await saveImages(input.images) : undefined;
+    let result: Awaited<ReturnType<typeof repo.upsertReview>>;
     try {
       result = await repo.upsertReview({
         itemId,
@@ -852,16 +937,14 @@ export function createApp(deps: AppDeps): Hono {
         rating: input.rating!,
         body: input.body!,
         shop: input.shop,
-        imagePath: newImagePath,
+        imagePaths: newImagePaths,
       });
     } catch (e) {
-      if (newImagePath) await deleteImage(config.imageDir, newImagePath);
+      if (newImagePaths) await deleteImages(newImagePaths).catch(() => undefined);
       throw e;
     }
-    // 差し替え・削除で使われなくなった旧ファイルを消す
-    if (newImagePath !== undefined && oldImagePath && oldImagePath !== newImagePath) {
-      await deleteImage(config.imageDir, oldImagePath);
-    }
+    // 差し替えで使われなくなった旧ファイルを消す
+    await deleteImages(result.removedImagePaths);
     repostGuard.record(String(user.id), result.review.body);
     return c.json(
       { review: await toPublicOne(result.review, user.id), created: result.created },
@@ -884,33 +967,42 @@ export function createApp(deps: AppDeps): Hono {
     if (!existing) throw Errors.notFound();
     if (existing.userId !== user.id) throw Errors.forbidden();
 
-    const oldImagePath = existing.imagePath;
-    let newImagePath: string | null | undefined;
-    if (input.image) {
-      newImagePath = await saveImage(config.imageDir, input.image.bytes, input.image.type);
-    } else if (input.removeImage) {
-      newImagePath = null;
+    // 画像編集の検証はファイルを保存する前に済ませる。
+    // keepImageIds が無ければ既存を全て保持し、新規画像を後ろに追加する
+    let keepImageIds: number[] | undefined;
+    if (input.keepImageIds !== undefined || input.images.length > 0) {
+      keepImageIds = input.keepImageIds ?? existing.images.map((image) => image.id);
+      const existingIds = new Set(existing.images.map((image) => image.id));
+      if (keepImageIds.some((imageId) => !existingIds.has(imageId))) {
+        throw Errors.validation("keepImageIds must reference images of this review");
+      }
+      if (keepImageIds.length + input.images.length > MAX_REVIEW_IMAGES) {
+        throw Errors.validation(`images must be at most ${MAX_REVIEW_IMAGES}`);
+      }
     }
+    const newImagePaths = await saveImages(input.images);
     let res: Awaited<ReturnType<typeof repo.updateOwnReview>>;
     try {
       res = await repo.updateOwnReview(id, user.id, {
         rating: input.rating,
         body: input.body,
         shop: input.shop,
-        imagePath: newImagePath,
+        images:
+          keepImageIds === undefined
+            ? undefined
+            : { keepImageIds, newImagePaths },
       });
     } catch (e) {
-      if (newImagePath) await deleteImage(config.imageDir, newImagePath);
+      await deleteImages(newImagePaths).catch(() => undefined);
       throw e;
     }
     if (!res.found || !res.owned) {
-      if (newImagePath) await deleteImage(config.imageDir, newImagePath);
+      await deleteImages(newImagePaths).catch(() => undefined);
       if (!res.found) throw Errors.notFound();
       throw Errors.forbidden();
     }
-    if (newImagePath !== undefined && oldImagePath && oldImagePath !== newImagePath) {
-      await deleteImage(config.imageDir, oldImagePath);
-    }
+    // 保持対象から外れた画像ファイルを消す
+    await deleteImages(res.removedImagePaths);
     if (input.body !== undefined) repostGuard.record(String(user.id), input.body);
     return c.json({
       review: res.review ? await toPublicOne(res.review, user.id) : null,
@@ -923,8 +1015,8 @@ export function createApp(deps: AppDeps): Hono {
     const res = await repo.deleteOwnReview(id, user.id);
     if (!res.found) throw Errors.notFound();
     if (!res.owned) throw Errors.forbidden();
-    // 削除したレビューの画像ファイルも消す (DB側のパスは削除時に消えている)
-    await deleteImage(config.imageDir, res.imagePath);
+    // 削除したレビューの画像ファイルも全て消す (DB側の行は削除時に消えている)
+    await deleteImages(res.imagePaths);
     return c.json({ ok: true });
   });
 
@@ -973,14 +1065,14 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   // レビュー画像の配信。公開中レビューの画像だけを返す
-  app.get("/v1/images/:reviewId", async (c) => {
+  app.get("/v1/images/:imageId", async (c) => {
     limitOrThrow(ipBucketKey("list", c), config.rateLimits.listPerIpPerMinute, MINUTE_MS);
-    const reviewId = parseWith(itemIdSchema, asReq(c).req.param("reviewId"));
-    const review = await repo.getReview(reviewId);
-    if (!review || review.status !== "published" || !review.imagePath) {
+    const imageId = parseWith(itemIdSchema, asReq(c).req.param("imageId"));
+    const image = await repo.getReviewImage(imageId);
+    if (!image || image.reviewStatus !== "published") {
       throw Errors.notFound("image not found");
     }
-    const fullPath = resolveImagePath(config.imageDir, review.imagePath);
+    const fullPath = resolveImagePath(config.imageDir, image.path);
     if (!fullPath) throw Errors.notFound("image not found");
     let bytes: Buffer;
     try {
@@ -990,7 +1082,7 @@ export function createApp(deps: AppDeps): Hono {
     }
     const type = detectImageType(bytes);
     if (!type) throw Errors.notFound("image not found");
-    const etag = `"${contentHash(review.imagePath)}"`;
+    const etag = `"${contentHash(image.path)}"`;
     c.header("Content-Type", IMAGE_CONTENT_TYPE[type]);
     c.header("Cache-Control", `public, max-age=${config.cacheMaxAgeSeconds}`);
     c.header("ETag", etag);
@@ -1104,11 +1196,10 @@ export function createApp(deps: AppDeps): Hono {
     const id = await numericParam(c, "id");
     const { status } = parseWith(z.object({ status: adminStatusSchema }), await readJson(c));
     const hiddenReason = status === "hidden" ? "admin" : null;
-    // 削除時は画像ファイルも消すため、先に旧パスを控える
-    const before = status === "deleted" ? await repo.getReview(id) : null;
-    const ok = await repo.setStatus(id, status, hiddenReason);
+    const { ok, removedImagePaths } = await repo.setStatus(id, status, hiddenReason);
     if (!ok) throw Errors.notFound();
-    if (before?.imagePath) await deleteImage(config.imageDir, before.imagePath);
+    // 削除で外れた画像ファイルを全て消す
+    await deleteImages(removedImagePaths);
     const review = await repo.getReview(id);
     const reportCount = await repo.countReports(id);
     const reactions = review ? await repo.getReactions([id], null) : {};
@@ -1425,13 +1516,13 @@ const DASHBOARD_HTML = `<!doctype html>
       var itemTd = td("");
       itemTd.appendChild(link);
       var bodyTd = td(r.body, "clip");
-      if (r.imageUrl) {
-        var imgLink = el("a", "", " [画像]");
-        imgLink.href = r.imageUrl;
+      (r.imageUrls || []).forEach(function (url, idx) {
+        var imgLink = el("a", "", " [画像" + (idx + 1) + "]");
+        imgLink.href = url;
         imgLink.target = "_blank";
         imgLink.rel = "noopener";
         bodyTd.appendChild(imgLink);
-      }
+      });
       row.append(
         td(String(r.id)),
         itemTd,
@@ -1749,17 +1840,18 @@ const PRIVACY_HTML = `<!doctype html>
   <section><h2>1. 扱う情報の範囲</h2>
     <ul>
       <li>本サービスは BOOTH とは無関係な、個人が運営する第三者レビューです。BOOTH 本体 (booth.pm) とは一切通信せず、BOOTH の商品情報を取得・保存しません (扱うのは商品/ショップの ID・サブドメインだけ)。</li>
+      <li>レビュー本文・評価・添付画像は、本拡張のサーバー (<code>reviews.luxdum.win</code>) にのみ保存され、BOOTH へ送信されることはありません。</li>
       <li>投稿には Discord アカウントでのログインが必要です (閲覧は未ログインでも可能)。Discord から取得するのはユーザーID・ユーザー名・表示名・アバターのみで、メールアドレスは取得しません。</li>
     </ul>
   </section>
 
   <section><h2>2. 保存する情報</h2>
     <ul>
-      <li><strong>Discord アカウント情報</strong>: ユーザーID・ユーザー名・表示名・アバターURL。レビューの作者表示に使います。公開画面に出すのは表示名とアバターだけで、ユーザー名とユーザーIDは公開しません (管理画面でのみ確認します)。</li>
+      <li><strong>Discord アカウント情報</strong>: ユーザーID・ユーザー名・表示名・アバターURL。レビューの作者表示に使います。投稿したレビューには表示名とアイコン (アバター) が表示されます。公開画面に出すのは表示名とアイコンだけで、Discord のユーザー名とユーザーIDは公開しません (管理画面でのみ確認します)。</li>
       <li><strong>カスタム表示名</strong>: 本人が設定した場合、その表示名を保存して公開画面の作者表示に使います。いつでも変更・解除でき、解除すると Discord の表示名に戻ります。</li>
-      <li><strong>セッション</strong>: ログイン状態を保つトークンのハッシュ値と有効期限 (トークン自体は保存しません)。</li>
+      <li><strong>セッション</strong>: ログイン状態を保つトークンのハッシュ値と有効期限 (トークン自体は保存しません)。有効期限は発行から30日で、ログアウトすると失効します。</li>
       <li><strong>レビュー内容</strong>: 5段階評価 (1〜5)・本文。投稿日時 (UTC)。</li>
-      <li><strong>添付画像</strong>: レビューに画像を付けた場合、その画像ファイル (1件につき1枚、png / jpeg / webp、5MBまで) をサーバーに保存し、公開中レビューの画像として配信します。個人が特定できる内容や、公開したくないものは付けないでください。</li>
+      <li><strong>スクリーンショット画像</strong>: レビューに画像を付けた場合、その画像ファイル (1件につき最大3枚、png / jpeg / webp、各5MBまで) をサーバーに保存し、公開中レビューの画像として配信します。画像は拡張側で自動的に圧縮してからサーバーへ送信します。個人が特定できる内容や、公開したくないものは付けないでください。</li>
       <li><strong>リアクション</strong>: レビューに付けた絵文字リアクションと、付けたユーザー。件数の表示と、付け外しの判定に使います。</li>
       <li><strong>ショップのサブドメイン</strong>: 投稿元 URL から採取した <code>xxx.booth.pm</code> のサブドメイン (ショップ単位の集計に使用)。</li>
       <li><strong>通報の記録</strong>: 通報されたレビューと通報したユーザー (重複通報の判定のみに使用)。</li>
@@ -1782,9 +1874,18 @@ const PRIVACY_HTML = `<!doctype html>
     </ul>
   </section>
 
-  <section><h2>5. 削除・非表示・投稿禁止</h2>
+  <section><h2>5. 投稿のルール</h2>
     <ul>
-      <li>自分のレビューは、ログインした状態でいつでも拡張内から削除できます。添付画像もあわせて削除します。画像だけを外すこともできます。</li>
+      <li>有料アセットの中身 (テクスチャ・モデル・音声・同梱ファイルなど) を転載する投稿は禁止です。スクリーンショットに有料アセットの中身が写り込むものも含みます。</li>
+      <li>他人への誹謗中傷、スパム、なりすまし、権利侵害、法令に違反する内容の投稿も禁止です。</li>
+      <li>違反が確認されたレビューや、他の利用者からの通報が多いレビューは、自動または管理者の判断で非表示・削除することがあります。繰り返し違反する場合は投稿禁止 (BAN) の対象になります。</li>
+    </ul>
+  </section>
+
+  <section><h2>6. 削除・非表示・投稿禁止</h2>
+    <ul>
+      <li>自分のレビューは、ログインした状態でいつでも拡張内から削除できます。レビューを削除すると、添付画像もあわせてサーバーから削除します。編集で画像だけを外すこともでき、外した画像はサーバーから削除します。</li>
+      <li>表示名は拡張内からいつでも変更・解除できます。ログアウトするとセッションは失効します。保存されているアカウント情報自体の削除を希望する場合は、下記のお問い合わせ先へご連絡ください。</li>
       <li>レビューが非表示になっている間は、添付画像も配信されません。管理者が削除したレビューの画像も削除します。</li>
       <li>他の利用者からの通報が一定数に達したレビューは自動で非表示になり、管理者が確認します。</li>
       <li>悪質な投稿者に対しては、ユーザー単位で「投稿禁止 (BAN)」を登録することがあります (新規投稿・編集・通報・リアクションができなくなります)。解除の問い合わせは下記の連絡先へ。</li>
@@ -1792,7 +1893,7 @@ const PRIVACY_HTML = `<!doctype html>
     </ul>
   </section>
 
-  <section><h2>6. お問い合わせ</h2>
+  <section><h2>7. お問い合わせ</h2>
     <ul>
       <li>GitHub Issues: <a href="https://github.com/LUXDUM/BoothReview/issues" rel="noopener">https://github.com/LUXDUM/BoothReview/issues</a></li>
       <li>ソースコードは公開しています (サーバー: <a href="https://github.com/LUXDUM/BoothReview" rel="noopener">LUXDUM/BoothReview</a> / 拡張: <a href="https://github.com/LUXDUM/BoothReviewExtension" rel="noopener">LUXDUM/BoothReviewExtension</a>)。</li>

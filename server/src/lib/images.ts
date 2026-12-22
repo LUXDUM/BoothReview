@@ -2,8 +2,11 @@ import { randomBytes } from "node:crypto";
 import { promises as fsp } from "node:fs";
 import path from "node:path";
 
-/** レビュー画像の上限 (5MB) */
+/** レビュー画像1枚の上限 (5MB) */
 export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+
+/** レビュー1件に添付できる画像の上限枚数 */
+export const MAX_REVIEW_IMAGES = 3;
 
 export type ImageType = "png" | "jpeg" | "webp";
 

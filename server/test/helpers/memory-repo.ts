@@ -24,7 +24,6 @@ type Row = {
   authorHash: string | null;
   rating: number;
   body: string;
-  imagePath?: string | null;
   status: ReviewStatus;
   hiddenReason: string | null;
   createdAt: Date;
@@ -51,6 +50,13 @@ export type MemoryDb = {
   }>;
   loginCodes: Array<{ codeHash: string; userId: number; expiresAt: Date }>;
   reactions: Array<{ reviewId: number; userId: number; emoji: string; createdAt: Date }>;
+  images: Array<{
+    id: number;
+    reviewId: number;
+    path: string;
+    sortOrder: number;
+    createdAt: Date;
+  }>;
 };
 
 export function createMemoryRepository(seed?: Partial<MemoryDb>): ReviewRepository {
@@ -63,11 +69,13 @@ export function createMemoryRepository(seed?: Partial<MemoryDb>): ReviewReposito
     oauthStates: [],
     loginCodes: [],
     reactions: [],
+    images: [],
     ...seed,
   };
   let nextReviewId = db.reviews.reduce((m, r) => Math.max(m, r.id), 0) + 1;
   let nextReportId = db.reports.reduce((m, r) => Math.max(m, r.id), 0) + 1;
   let nextUserId = db.users.reduce((m, u) => Math.max(m, u.id), 0) + 1;
+  let nextImageId = db.images.reduce((m, i) => Math.max(m, i.id), 0) + 1;
 
   const byId = (id: number) => db.reviews.find((r) => r.id === id);
   const userById = (id: number | null) => db.users.find((u) => u.id === id);
@@ -89,7 +97,10 @@ export function createMemoryRepository(seed?: Partial<MemoryDb>): ReviewReposito
         : { ...LEGACY_AUTHOR },
       rating: r.rating,
       body: r.body,
-      imagePath: r.imagePath ?? null,
+      images: db.images
+        .filter((i) => i.reviewId === r.id)
+        .sort((a, b) => a.sortOrder - b.sortOrder || a.id - b.id)
+        .map((i) => ({ id: i.id, path: i.path, sortOrder: i.sortOrder })),
       shop: r.shop ?? null,
       status: r.status,
       hiddenReason: r.hiddenReason,
@@ -97,6 +108,26 @@ export function createMemoryRepository(seed?: Partial<MemoryDb>): ReviewReposito
       updatedAt: new Date(r.updatedAt),
     };
   }
+
+  /** 既存画像を全て差し替え、外れた旧パスを返す */
+  const replaceImages = (reviewId: number, paths: string[]): string[] => {
+    const removed = db.images
+      .filter((i) => i.reviewId === reviewId)
+      .map((i) => i.path)
+      .filter((path) => !paths.includes(path));
+    db.images = db.images.filter((i) => i.reviewId !== reviewId);
+    paths.forEach((path, i) => {
+      db.images.push({ id: nextImageId++, reviewId, path, sortOrder: i, createdAt: new Date() });
+    });
+    return removed;
+  };
+
+  /** 画像行を消し、そのパスを返す */
+  const clearImages = (reviewId: number): string[] => {
+    const removed = db.images.filter((i) => i.reviewId === reviewId).map((i) => i.path);
+    db.images = db.images.filter((i) => i.reviewId !== reviewId);
+    return removed;
+  };
 
   const sortReviews = (rows: Row[], sort: ReviewSort = "newest"): Row[] =>
     rows.sort((a, b) => {
@@ -210,9 +241,14 @@ export function createMemoryRepository(seed?: Partial<MemoryDb>): ReviewReposito
 
     // --- レビュー ---
 
-    async listPublishedReviews(itemId, page, perPage, sort = "newest") {
+    async listPublishedReviews(itemId, page, perPage, sort = "newest", excludeUserId = null) {
       const published = sortReviews(
-        db.reviews.filter((r) => r.itemId === itemId && r.status === "published"),
+        db.reviews.filter(
+          (r) =>
+            r.itemId === itemId &&
+            r.status === "published" &&
+            (excludeUserId === null || excludeUserId === undefined || r.userId !== excludeUserId),
+        ),
         sort,
       );
       return {
@@ -282,9 +318,10 @@ export function createMemoryRepository(seed?: Partial<MemoryDb>): ReviewReposito
         existing.rating = input.rating;
         existing.body = input.body;
         if (input.shop !== undefined) existing.shop = input.shop;
-        if (input.imagePath !== undefined) existing.imagePath = input.imagePath;
+        const removedImagePaths =
+          input.imagePaths !== undefined ? replaceImages(existing.id, input.imagePaths) : [];
         existing.updatedAt = now;
-        return { review: clone(existing), created: false };
+        return { review: clone(existing), created: false, removedImagePaths };
       }
       const row: Row = {
         id: nextReviewId++,
@@ -294,14 +331,14 @@ export function createMemoryRepository(seed?: Partial<MemoryDb>): ReviewReposito
         authorHash: null,
         rating: input.rating,
         body: input.body,
-        imagePath: input.imagePath ?? null,
         status: "published",
         hiddenReason: null,
         createdAt: now,
         updatedAt: now,
       };
       db.reviews.push(row);
-      return { review: clone(row), created: true };
+      if (input.imagePaths !== undefined) replaceImages(row.id, input.imagePaths);
+      return { review: clone(row), created: true, removedImagePaths: [] };
     },
 
     async getReview(id) {
@@ -309,27 +346,62 @@ export function createMemoryRepository(seed?: Partial<MemoryDb>): ReviewReposito
       return row ? clone(row) : null;
     },
 
+    async getReviewImage(imageId) {
+      const image = db.images.find((i) => i.id === imageId);
+      if (!image) return null;
+      const review = byId(image.reviewId);
+      if (!review) return null;
+      return {
+        id: image.id,
+        reviewId: image.reviewId,
+        path: image.path,
+        reviewStatus: review.status,
+      };
+    },
+
     async updateOwnReview(id, userId, patch) {
       const row = byId(id);
-      if (!row) return { found: false, owned: false, review: null };
-      if (row.userId !== userId) return { found: true, owned: false, review: null };
+      if (!row) return { found: false, owned: false, review: null, removedImagePaths: [] };
+      if (row.userId !== userId) {
+        return { found: true, owned: false, review: null, removedImagePaths: [] };
+      }
       if (patch.rating !== undefined) row.rating = patch.rating;
       if (patch.body !== undefined) row.body = patch.body;
       if (patch.shop !== undefined) row.shop = patch.shop;
-      if (patch.imagePath !== undefined) row.imagePath = patch.imagePath;
+      let removedImagePaths: string[] = [];
+      if (patch.images !== undefined) {
+        const keepIds = new Set(patch.images.keepImageIds);
+        const current = db.images
+          .filter((i) => i.reviewId === id)
+          .sort((a, b) => a.sortOrder - b.sortOrder || a.id - b.id);
+        const kept = current.filter((i) => keepIds.has(i.id));
+        removedImagePaths = current.filter((i) => !keepIds.has(i.id)).map((i) => i.path);
+        db.images = db.images.filter((i) => i.reviewId !== id || keepIds.has(i.id));
+        kept.forEach((image, i) => {
+          image.sortOrder = i;
+        });
+        patch.images.newImagePaths.forEach((path, i) => {
+          db.images.push({
+            id: nextImageId++,
+            reviewId: id,
+            path,
+            sortOrder: kept.length + i,
+            createdAt: new Date(),
+          });
+        });
+      }
       row.updatedAt = new Date();
-      return { found: true, owned: true, review: clone(row) };
+      return { found: true, owned: true, review: clone(row), removedImagePaths };
     },
 
     async deleteOwnReview(id, userId) {
       const row = byId(id);
-      if (!row) return { found: false, owned: false, imagePath: null };
-      if (row.userId !== userId) return { found: true, owned: false, imagePath: null };
-      const imagePath = row.imagePath ?? null;
+      if (!row) return { found: false, owned: false, imagePaths: [] };
+      if (row.userId !== userId) return { found: true, owned: false, imagePaths: [] };
       row.status = "deleted";
-      row.imagePath = null;
+      const imagePaths = clearImages(id);
       row.updatedAt = new Date();
-      return { found: true, owned: true, imagePath };
+      return { found: true, owned: true, imagePaths };
     },
 
     async toggleReaction(reviewId, userId, emoji) {
@@ -383,12 +455,12 @@ export function createMemoryRepository(seed?: Partial<MemoryDb>): ReviewReposito
 
     async setStatus(reviewId, status, hiddenReason) {
       const row = byId(reviewId);
-      if (!row) return false;
+      if (!row) return { ok: false, removedImagePaths: [] };
       row.status = status;
       row.hiddenReason = hiddenReason;
-      if (status === "deleted") row.imagePath = null;
+      const removedImagePaths = status === "deleted" ? clearImages(reviewId) : [];
       row.updatedAt = new Date();
-      return true;
+      return { ok: true, removedImagePaths };
     },
 
     async adminListReviews({ status, itemId, query, authorQuery, order, page, perPage }) {

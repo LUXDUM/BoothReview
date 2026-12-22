@@ -30,6 +30,8 @@ node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 | `TUNNEL_TOKEN` | Cloudflare Tunnel のトークン (後述) |
 | `BACKUP_DIR` | バックアップ保存先。別ディスクなら `/mnt/backup/boothreview` など |
 | `API_PORT` | サーバー内のAPIポート (127.0.0.1 のみに bind) |
+| `MIN_BODY_LEN` | レビュー本文の最小文字数 (初期1)。既存の `.env` に `10` が残っていると1文字投稿ができないので確認すること |
+| `IMAGE_DIR` | レビュー画像の保存先。docker-compose では名前付きボリューム `review-images` を `/data/images` にマウントし、こちらで上書きする |
 
 ### Discord アプリの作成と redirect URI 登録
 
@@ -118,6 +120,18 @@ docker compose up -d api backup
 
 復元後は `curl http://127.0.0.1:$API_PORT/healthz` と最新ページの確認を推奨。
 
+### 添付画像の保全
+
+レビュー画像は DB ではなく名前付きボリューム `review-images` (`/data/images`) にあるため、日次ダンプには含まれない。DB を復元しても画像ファイルが無ければ `imageUrl` は 404 になる。必要ならボリュームも別に控えること。
+
+```bash
+# 画像ボリュームを tar で控える例
+docker run --rm -v boothreview_review-images:/data/images:ro -v "$PWD":/backup alpine \
+  tar czf /backup/review-images.tar.gz -C /data/images .
+```
+
+ボリューム名は compose のプロジェクト名で前置されるため、`docker volume ls` で実名を確認すること。
+
 ## 4. ログ
 
 すべてのコンテナで `json-file` ドライバーに **10MB × 3世代のローテーション** を設定済み (docker-compose.yml `x-logging`)。
@@ -170,6 +184,13 @@ git pull
 docker compose up -d --build   # ビルド + マイグレーション適用 + ローリング
 ```
 
+表示名変更・リアクション・画像添付の更新 (マイグレーション `0005`) を反映するときは、次も確認すること。
+
+- 既存 `.env` の `MIN_BODY_LEN` が `10` のままだと1文字投稿ができない。`1` に変える (未設定なら既定の1になる)
+- compose に名前付きボリューム `review-images` が増えているため、`docker compose up -d --build` で api コンテナが作り直され、ボリュームが新規作成される。既存の DB ボリュームには影響しない
+- 画像は `IMAGE_DIR=/data/images` (ボリューム内) に保存される。`.env` の `IMAGE_DIR` は compose 側の指定で上書きされる
+- 起動時に `0005` が自動適用される。既存レビュー・旧匿名レビューはそのまま残る
+
 - DBスキーマを変える場合: `server/src/db/schema.ts` を編集 → `npm run db:generate` → SQL をコミット
 - `restart: unless-stopped` のためサーバー再起動後も自動で立ち上がる
 
@@ -186,7 +207,9 @@ docker compose up -d --build   # ビルド + マイグレーション適用 + �
 | `healthz` が 503 | `docker compose logs db`、DBの起動とパスワード |
 |留意された cloudflared の再起動 | `docker compose logs cloudflared` — Token が正しく .env に置かれているか |
 | 429 が異常に多い | `.env` のレート制限値と本拠地の IP 変動 |
-| 投稿POSTが 400 | `MIN_BODY_LEN` と本文の文字数 |
+| 投稿POSTが 400 | `MIN_BODY_LEN` と本文の文字数、添付画像の形式 (png / jpeg / webp のみ) |
+| 画像付き投稿が 413 | 添付画像が5MBを超えている |
+| 画像が 404 | レビューが非公開・削除済み、または画像ファイルがボリュームに無い (DBだけ復元した場合など) |
 | 投稿POSTが 401 | 未ログイン・セッション期限切れ (30日)。拡張で再ログイン |
 | ログイン開始が 503 | `.env` の `DISCORD_CLIENT_ID` / `DISCORD_CLIENT_SECRET` 未設定 |
 | Discord認可でエラー | Developer Portal の Redirects と `DISCORD_REDIRECT_URI` の完全一致を確認 |

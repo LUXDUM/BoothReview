@@ -17,6 +17,7 @@ beforeAll(async () => {
     ADMIN_TOKEN: TOKEN,
     MIN_BODY_LEN: "10",
     RATE_LIMIT_POST_PER_IP_PER_5MIN: "50",
+    RATE_LIMIT_ADMIN_AUTH_FAIL_PER_IP_PER_MINUTE: "3",
   });
   const repo = createMemoryRepository();
   deps = { config, repo, limiter: createRateLimiter(), logger: silentLogger };
@@ -47,6 +48,23 @@ describe("GET /v1/admin/stats", () => {
   it("トークンなしは 401", async () => {
     const res = await app.request("/v1/admin/stats");
     expect(res.status).toBe(401);
+  });
+
+  it("認証失敗が続くと 429 になり、正しいトークンは通る", async () => {
+    for (let i = 0; i < 3; i++) {
+      const res = await app.request("/v1/admin/stats", {
+        headers: { authorization: "Bearer wrong-token" },
+      });
+      expect(res.status).toBe(401);
+    }
+    const limited = await app.request("/v1/admin/stats", {
+      headers: { authorization: "Bearer wrong-token" },
+    });
+    expect(limited.status).toBe(429);
+    const ok = await app.request("/v1/admin/stats", {
+      headers: { authorization: `Bearer ${TOKEN}` },
+    });
+    expect(ok.status).toBe(200);
   });
 
   it("全体統計を返す", async () => {

@@ -14,10 +14,14 @@ services:
     env_file: .env
     environment:
       NODE_ENV: production
+      # レビュー画像の保存先 (下の名前付きボリュームをマウントする)
+      IMAGE_DIR: /data/images
       DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
     # 管理ダッシュボードでバックアップ一覧を表示するための read-only マウント
     volumes:
-      - ./backups:/backups:ro
+      - ${BACKUP_DIR:-./backups}:/backups:ro
+      # レビューに添付された画像。DBバックアップとは別に保全すること
+      - review-images:/data/images
     ports:
       # ホスト側のみ `${API_PORT}` に露出 (127.0.0.1 bind)。コンテナ内は固定 8080。
       # 例: 宿マシンの 8080 が他サービス (MagicMirror 等) で使用中なら API_PORT=18080 を .env に。
@@ -97,6 +101,7 @@ services:
 
 volumes:
   db-data:
+  review-images:
 
 networks:
   internal:

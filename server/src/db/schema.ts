@@ -6,6 +6,7 @@ import {
   index,
   integer,
   pgTable,
+  primaryKey,
   smallint,
   text,
   timestamp,
@@ -21,6 +22,8 @@ export const users = pgTable("users", {
   discordId: text("discord_id").notNull().unique(),
   username: text("username").notNull(),
   displayName: text("display_name").notNull(),
+  /** 本人が設定した表示名。null なら Discord 表示名を使う。ログイン同期では上書きしない */
+  customDisplayName: text("custom_display_name"),
   avatarUrl: text("avatar_url"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
@@ -92,6 +95,8 @@ export const reviews = pgTable(
     authorHash: char("author_hash", { length: 64 }),
     rating: smallint("rating").notNull(),
     body: text("body").notNull(),
+    /** 添付画像の相対パス (ファイル名)。実ファイルは IMAGE_DIR 配下 */
+    imagePath: text("image_path"),
     status: text("status").notNull().default("published"),
     hiddenReason: text("hidden_reason"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
@@ -175,7 +180,24 @@ export const reviewStats = pgTable("review_stats", {
 });
 
 /**
- * 将来の画像添付 (今回未実装) 用の拡張ポイント:
- * review_assets テーブルを reviews.id への外部キーで後から追加するだけでよい構造。
- * reviews 側には画像に関連する列を持たせない。
+ * review_reactions: 絵文字リアクション。
+ * 1ユーザーが同じレビューに同じ絵文字を付けられるのは1回まで (複合主キー)。
+ * 許可絵文字の検証はアプリ側と CHECK 制約の両方で行う。
  */
+export const reviewReactions = pgTable(
+  "review_reactions",
+  {
+    reviewId: bigint("review_id", { mode: "number" })
+      .notNull()
+      .references(() => reviews.id, { onDelete: "cascade" }),
+    userId: bigint("user_id", { mode: "number" })
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    emoji: text("emoji").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.reviewId, t.userId, t.emoji] }),
+    index("review_reactions_user_idx").on(t.userId),
+  ],
+);

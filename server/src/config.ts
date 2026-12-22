@@ -40,7 +40,7 @@ const envSchema = z.object({
   TRUSTED_PROXY_CIDRS: z
     .string()
     .default("127.0.0.1/32,::1/128,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16"),
-  MIN_BODY_LEN: z.coerce.number().int().positive().default(10),
+  MIN_BODY_LEN: z.coerce.number().int().positive().default(1),
   MAX_BODY_LEN: z.coerce.number().int().positive().max(2000).default(2000),
   // 一定数以上の通報で自動非表示になる閾値
   REPORT_AUTOHIDE_THRESHOLD: z.coerce.number().int().positive().default(5),
@@ -53,8 +53,12 @@ const envSchema = z.object({
   RATE_LIMIT_LIST_PER_IP_PER_MINUTE: z.coerce.number().int().positive().default(120),
   RATE_LIMIT_MINE_PER_IP_PER_MINUTE: z.coerce.number().int().positive().default(30),
   RATE_LIMIT_ADMIN_PER_IP_PER_MINUTE: z.coerce.number().int().positive().default(20),
+  // 管理トークンの総当たり対策: 認証失敗だけを数える
+  RATE_LIMIT_ADMIN_AUTH_FAIL_PER_IP_PER_MINUTE: z.coerce.number().int().positive().default(10),
   // 管理ダッシュボードで一覧するバックアップディレクトリ (api コンテナに read-only でマウント)
   BACKUPS_DIR: z.string().default("/backups"),
+  // レビュー画像の保存先。docker-compose では名前付きボリュームをマウントしたパスに固定する
+  IMAGE_DIR: z.string().min(1).default("./data/images"),
   PER_PAGE_DEFAULT: z.coerce.number().int().positive().default(10),
   PER_PAGE_MAX: z.coerce.number().int().positive().default(50),
   CACHE_MAX_AGE_SECONDS: z.coerce.number().int().nonnegative().default(60),
@@ -82,11 +86,13 @@ export type Config = {
     listPerIpPerMinute: number;
     minePerIpPerMinute: number;
     adminPerIpPerMinute: number;
+    adminAuthFailPerIpPerMinute: number;
   };
   perPageDefault: number;
   perPageMax: number;
   cacheMaxAgeSeconds: number;
   backupDir: string;
+  imageDir: string;
 };
 
 export function parseConfig(env: NodeJS.ProcessEnv): Config {
@@ -126,11 +132,13 @@ export function parseConfig(env: NodeJS.ProcessEnv): Config {
       listPerIpPerMinute: e.RATE_LIMIT_LIST_PER_IP_PER_MINUTE,
       minePerIpPerMinute: e.RATE_LIMIT_MINE_PER_IP_PER_MINUTE,
       adminPerIpPerMinute: e.RATE_LIMIT_ADMIN_PER_IP_PER_MINUTE,
+      adminAuthFailPerIpPerMinute: e.RATE_LIMIT_ADMIN_AUTH_FAIL_PER_IP_PER_MINUTE,
     },
     perPageDefault: e.PER_PAGE_DEFAULT,
     perPageMax: e.PER_PAGE_MAX,
     cacheMaxAgeSeconds: e.CACHE_MAX_AGE_SECONDS,
     backupDir: e.BACKUPS_DIR,
+    imageDir: e.IMAGE_DIR,
   };
 }
 

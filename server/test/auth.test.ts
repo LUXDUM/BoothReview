@@ -114,10 +114,9 @@ describe("GET /auth/discord/callback + POST /v1/auth/exchange", () => {
     expect(new Date(data.expiresAt).getTime()).toBeGreaterThan(Date.now());
     expect(data.user).toEqual({
       id: expect.any(Number),
-      discordId: "123456789012345678",
-      username: "takadan",
       displayName: "たかだん",
       avatarUrl: "https://cdn.discordapp.com/avatars/123456789012345678/abc.png",
+      customDisplayName: null,
     });
 
     // コードは一回限り
@@ -134,7 +133,7 @@ describe("GET /auth/discord/callback + POST /v1/auth/exchange", () => {
     });
     expect(me.status).toBe(200);
     const meData = await me.json();
-    expect(meData.user.username).toBe("takadan");
+    expect(meData.user.displayName).toBe("たかだん");
     expect(meData.stats).toEqual({ reviewCount: 0, averageRating: null });
   });
 
@@ -263,7 +262,7 @@ describe("GET /v1/me, /v1/me/reviews, POST /v1/auth/logout", () => {
     await postReview(app, a.headers, 200, { rating: 3, body: "まあまあの商品でした" });
 
     const me = await (await app.request("/v1/me", { headers: a.headers })).json();
-    expect(me.user.username).toBe("alice");
+    expect(me.user.displayName).toBe("alice");
     expect(me.stats).toEqual({ reviewCount: 2, averageRating: 4 });
 
     const list = await (await app.request("/v1/me/reviews", { headers: a.headers })).json();

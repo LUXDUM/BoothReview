@@ -1,7 +1,7 @@
 # DB 設計
 
 PostgreSQL 16。マイグレーションは drizzle-kit (`server/drizzle/`) で管理し、API 起動時に自動適用される。
-`0004_discord_oauth_login.sql` で匿名投稿から Discord ログイン制へ移行した (手書きマイグレーション)。
+`0004_discord_oauth_login.sql` で匿名投稿から Discord ログイン制へ移行し、`0005_custom_name_reactions_images.sql` で表示名変更・絵文字リアクション・画像添付を追加した (どちらも手書きマイグレーション)。
 
 ## テーブル
 
@@ -15,8 +15,9 @@ Discord OAuth (scope=identify) でログインしたユーザー。メールア�
 | discord_id | text NOT NULL UNIQUE | Discord ユーザーID |
 | username | text NOT NULL | Discord ユーザー名 |
 | display_name | text NOT NULL | Discord 表示名 (global_name、無ければ username) |
+| custom_display_name | text NULL | 本人が設定した表示名 (1〜32文字、CHECK付き)。NULL なら Discord 表示名を使う |
 | avatar_url | text NULL | アバター画像URL |
-| created_at / updated_at / last_login_at | timestamptz | ログインのたびにプロフィールと last_login_at を更新 |
+| created_at / updated_at / last_login_at | timestamptz | ログインのたびに Discord プロフィールと last_login_at を更新。custom_display_name は上書きしない |
 
 ### `sessions`
 
@@ -47,7 +48,8 @@ Discord OAuth (scope=identify) でログインしたユーザー。メールア�
 | user_id | bigint NULL FK → users.id | 投稿ユーザー。旧匿名レビューは NULL |
 | author_hash | char(64) NULL | 旧匿名レビューの匿名IDハッシュ。新規投稿では NULL。APIには出さない |
 | rating | smallint NOT NULL | CHECK (1..5) |
-| body | text NOT NULL | CHECK (長さ 1..20000)。実運用上の上限は .env (`MIN_/MAX_BODY_LEN`) |
+| body | text NOT NULL | CHECK (長さ 1..20000)。実運用上の範囲は .env (`MIN_/MAX_BODY_LEN`、初期 1 / 2000) |
+| image_path | text NULL | 添付画像の相対パス (ファイル名)。実ファイルは `IMAGE_DIR` 配下。APIには `imageUrl` として出す |
 | status | text NOT NULL DEFAULT 'published' | CHECK (`published` / `hidden` / `deleted`)。**物理削除はしない** |
 | hidden_reason | text NULL | `admin` / `auto_report` / NULL |
 | created_at / updated_at | timestamptz | |
@@ -87,6 +89,20 @@ Discord OAuth (scope=identify) でログインしたユーザー。メールア�
 - `UNIQUE (user_id) WHERE user_id IS NOT NULL`、`UNIQUE (author_hash) WHERE author_hash IS NOT NULL`
 - 旧匿名レビューはBANできない (管理APIが理由を返して 400)
 
+### `review_reactions`
+
+絵文字リアクション。使える絵文字は 👍 ❤️ 😂 😮 😢 🎉 のみ (アプリ側と CHECK 制約の両方で検証)。
+
+| カラム | 型 | 説明 |
+|---|---|---|
+| review_id | bigint FK → reviews.id (ON DELETE CASCADE) | |
+| user_id | bigint FK → users.id (ON DELETE CASCADE) | |
+| emoji | text NOT NULL | CHECK (許可絵文字のみ) |
+| created_at | timestamptz | |
+
+- 複合主キー `(review_id, user_id, emoji)` — 同じユーザーが同じ絵文字を重ねて付けられない
+- `INDEX (user_id)`
+
 ### `review_stats`(集計テーブル)
 
 | カラム | 型 |
@@ -110,28 +126,23 @@ ON CONFLICT (item_id) DO UPDATE
       updated_at = now();
 ```
 
-## 将来の画像添付 (今回未実装)
+## 添付画像のファイル
 
-`reviews` 側に画像の列を持たせず、後から次のようなテーブルを追加するだけで拡張できる構造にしてある:
-
-```sql
-CREATE TABLE review_assets (
-  id bigserial PRIMARY KEY,
-  review_id bigint NOT NULL REFERENCES reviews(id),
-  -- 後日決める (URL/フォーマット/サイズ など)
-  created_at timestamptz NOT NULL DEFAULT now()
-);
-```
+- 実ファイルは DB ではなく `IMAGE_DIR` (docker-compose では名前付きボリューム `review-images` を `/data/images` にマウント) に置く。ファイル名は推測困難なランダム名で、DB には相対パス (ファイル名) だけを保存する
+- 形式は png / jpeg / webp のみ、マジックバイトで判定し、上限は5MB
+- 差し替え・`removeImage`・レビュー削除 (本人 / 管理) では旧ファイルも削除し、`image_path` も消す。非表示 (hidden) の間は配信だけ止め、ファイルは残す
+- DB の日次バックアップには画像ファイルは含まれない。ボリューム側も別に保全すること (docs/ops.md)
 
 ## マイグレーション
 
 - スキーマ変更は `server/src/db/schema.ts` を編集 → `npm run db:generate`(server/ 内)で SQL を生成
-- トリガー・CHECK・部分ユニークなど drizzle-kit が出力しないものは手書き SQL を追加している (`0001_review_checks_and_stats_trigger.sql`、`0004_discord_oauth_login.sql`)。手書き分は `meta/_journal.json` への登録が必要で、snapshot は持たない
+- トリガー・CHECK・部分ユニークなど drizzle-kit が出力しないものは手書き SQL を追加している (`0001_review_checks_and_stats_trigger.sql`、`0004_discord_oauth_login.sql`、`0005_custom_name_reactions_images.sql`)。手書き分は `meta/_journal.json` への登録が必要で、snapshot は持たない (0004 / 0005 の snapshot は無い)
 - 適用は API コンテナ起動時 (drizzle `migrate()`)
 
 ## 保持方針 (個人情報)
 
-- Discord から取得・保存するのはユーザーID・ユーザー名・表示名・アバターURLのみ。メールアドレスは取得しない
+- Discord から取得・保存するのはユーザーID・ユーザー名・表示名・アバターURLのみ。メールアドレスは取得しない。公開APIに出すのは表示名 (カスタム表示名があればそちら) とアバターだけで、ユーザー名・ユーザーIDは管理APIでのみ出す
+- カスタム表示名・リアクション・添付画像も保存する。添付画像は公開中レビューのものだけ配信し、削除時にファイルも消す
 - セッショントークン・ログインコード・OAuth state はハッシュのみ保存する
 - IP: 永続保存しない (レート制限のメモリカウンタのみ)
 - 旧匿名レビューは作者を「匿名ユーザー（旧）」として保持する。旧ハッシュはAPIレスポンスに出さない

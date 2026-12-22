@@ -10,22 +10,50 @@ export type UserRecord = {
   id: number;
   discordId: string;
   username: string;
+  /** Discord 側の表示名。ログインのたびに同期する */
   displayName: string;
+  /** 本人が設定した表示名。未設定なら null で、Discord 表示名を使う */
+  customDisplayName: string | null;
   avatarUrl: string | null;
 };
 
-/** レビューに表示する作者情報。旧匿名レビューは displayName のみで他は null */
+/** 画面に出す表示名。カスタム表示名があればそちらを優先する */
+export function effectiveDisplayName(user: Pick<UserRecord, "displayName" | "customDisplayName">): string {
+  return user.customDisplayName ?? user.displayName;
+}
+
+/**
+ * 作者情報の内部表現。displayName は実効表示名。
+ * username / discordId は管理APIでのみ出し、公開APIでは落とす。
+ * 旧匿名レビューは displayName のみで他は null。
+ */
 export type AuthorInfo = {
   displayName: string;
   username: string | null;
+  discordId: string | null;
   avatarUrl: string | null;
 };
 
 export const LEGACY_AUTHOR: AuthorInfo = {
   displayName: "匿名ユーザー（旧）",
   username: null,
+  discordId: null,
   avatarUrl: null,
 };
+
+/** リアクションに使える絵文字。レスポンスもこの順で返す */
+export const REACTION_EMOJIS = ["👍", "❤️", "😂", "😮", "😢", "🎉"] as const;
+export type ReactionEmoji = (typeof REACTION_EMOJIS)[number];
+
+export type ReactionSummary = {
+  emoji: ReactionEmoji;
+  count: number;
+  /** 閲覧中のユーザーが付けているか。未ログイン・無効トークンでは false */
+  reacted: boolean;
+};
+
+/** レビュー一覧の並び順。同評価内は新しい順 */
+export type ReviewSort = "newest" | "rating_desc" | "rating_asc";
 
 export type ReviewRecord = {
   id: number;
@@ -37,6 +65,8 @@ export type ReviewRecord = {
   author: AuthorInfo;
   rating: number;
   body: string;
+  /** 画像ファイルの相対パス (ファイル名)。無ければ null。APIには imageUrl として出す */
+  imagePath: string | null;
   /** 投稿元URLから採取したショップのサブドメイン (未記録なら null / undefined) */
   shop?: string | null;
   status: ReviewStatus;
@@ -90,6 +120,9 @@ export type ReviewRepository = {
 
   getUser(id: number): Promise<UserRecord | null>;
 
+  /** カスタム表示名を設定・解除する (null で解除)。ユーザーが無ければ null */
+  setCustomDisplayName(userId: number, customDisplayName: string | null): Promise<UserRecord | null>;
+
   /** 一回限りログインコードを保存する (コード自体はハッシュのみ) */
   createLoginCode(input: { codeHash: string; userId: number; expiresAt: Date }): Promise<void>;
 
@@ -117,11 +150,12 @@ export type ReviewRepository = {
 
   // --- レビュー ---
 
-  /** 公開中レビューの一覧 (作成日時の新しい順) */
+  /** 公開中レビューの一覧。sort 未指定は新しい順 */
   listPublishedReviews(
     itemId: number,
     page: number,
     perPage: number,
+    sort?: ReviewSort,
   ): Promise<{ items: ReviewRecord[]; total: number }>;
 
   /** 公開中レビューの集計 (集計テーブルから O(1) で読む) */
@@ -133,11 +167,12 @@ export type ReviewRepository = {
   /** ショップ集計: そのショップのサブドメインが付いた公開レビューのみ */
   getShopSummary(shop: string): Promise<Summary>;
 
-  /** ショップ集計: 公開レビュー一覧 (作成日時の新しい順) */
+  /** ショップ集計: 公開レビュー一覧。sort 未指定は新しい順 */
   listShopReviews(
     shop: string,
     page: number,
     perPage: number,
+    sort?: ReviewSort,
   ): Promise<{ items: ReviewRecord[]; total: number }>;
 
   /** 自分のレビュー (同一ユーザー)。公開/非公開どちらも対象 */
@@ -154,6 +189,8 @@ export type ReviewRepository = {
     body: string;
     /** 投稿元のショップサブドメイン (指定時のみ更新)。ショップ集計に使用 */
     shop?: string | undefined;
+    /** 画像の相対パス。未指定は既存を維持、null は削除、文字列は差し替え */
+    imagePath?: string | null | undefined;
   }): Promise<{ review: ReviewRecord; created: boolean }>;
 
   getReview(id: number): Promise<ReviewRecord | null>;
@@ -161,10 +198,35 @@ export type ReviewRepository = {
   updateOwnReview(
     id: number,
     userId: number,
-    patch: { rating?: number | undefined; body?: string | undefined; shop?: string | undefined },
+    patch: {
+      rating?: number | undefined;
+      body?: string | undefined;
+      shop?: string | undefined;
+      /** 画像の相対パス。未指定は維持、null は削除、文字列は差し替え */
+      imagePath?: string | null | undefined;
+    },
   ): Promise<OwnLookup>;
 
-  deleteOwnReview(id: number, userId: number): Promise<{ found: boolean; owned: boolean }>;
+  /**
+   * 自分のレビューを論理削除し、画像パスも消す。
+   * 戻り値の imagePath は削除前に付いていた画像 (ファイル削除用)。
+   */
+  deleteOwnReview(
+    id: number,
+    userId: number,
+  ): Promise<{ found: boolean; owned: boolean; imagePath: string | null }>;
+
+  /** リアクションを付け外しする。付けた直後なら true、外した直後なら false */
+  toggleReaction(reviewId: number, userId: number, emoji: ReactionEmoji): Promise<boolean>;
+
+  /**
+   * 複数レビューのリアクション集計。count が 0 の絵文字は含めず、
+   * REACTION_EMOJIS の順で返す。リアクションが無いレビューはキー自体が無い。
+   */
+  getReactions(
+    reviewIds: number[],
+    viewerUserId: number | null,
+  ): Promise<Record<number, ReactionSummary[]>>;
 
   /** 通報登録。同一 (review_id, reporter_user_id) の重複は追加しない */
   addReport(reviewId: number, reporterUserId: number): Promise<{ added: boolean }>;
@@ -172,7 +234,10 @@ export type ReviewRepository = {
   /** 対象レビューに付いた通報の総数 */
   countReports(reviewId: number): Promise<number>;
 
-  /** 管理者操作 / 自動非表示: status の変更 (物理削除はしない) */
+  /**
+   * 管理者操作 / 自動非表示: status の変更 (物理削除はしない)。
+   * deleted にすると画像パスも消す (ファイルは呼び出し側で消す)。
+   */
   setStatus(reviewId: number, status: ReviewStatus, hiddenReason: string | null): Promise<boolean>;
 
   /** 管理用一覧 (status / itemId / 本文検索 / 作者検索 / 並び順で絞り込み, 通報数付き) */

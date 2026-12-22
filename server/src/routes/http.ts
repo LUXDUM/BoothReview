@@ -4,12 +4,16 @@ import { cors } from "hono/cors";
 import { promises as fsp } from "node:fs";
 import { z, ZodError } from "zod";
 import type { Config } from "../config.js";
-import type {
-  AuthorInfo,
-  ReviewRecord,
-  ReviewRepository,
-  ReviewStatus,
-  UserRecord,
+import {
+  REACTION_EMOJIS,
+  effectiveDisplayName,
+  type ReactionEmoji,
+  type ReactionSummary,
+  type ReviewRecord,
+  type ReviewRepository,
+  type ReviewSort,
+  type ReviewStatus,
+  type UserRecord,
 } from "../lib/repo.js";
 import type { RateLimiter } from "../lib/rate-limit.js";
 import type { Logger } from "../lib/logger.js";
@@ -21,8 +25,18 @@ import {
   itemIdSchema,
   pageSchema,
   ratingSchema,
+  sanitizeBody,
   shopSchema,
 } from "../lib/validation.js";
+import {
+  IMAGE_CONTENT_TYPE,
+  MAX_IMAGE_BYTES,
+  deleteImage,
+  detectImageType,
+  resolveImagePath,
+  saveImage,
+  type ImageType,
+} from "../lib/images.js";
 import { randomToken, sha256Hex } from "../lib/hash.js";
 import { extractClientIp } from "../lib/ip.js";
 import { assertBodyAllowed, createRepostGuard, type RepostGuard } from "../lib/moderation.js";
@@ -37,6 +51,8 @@ const HOUR_MS = 60 * 60 * 1000;
 const MINUTE_MS = 60 * 1000;
 const FIVE_MIN_MS = 5 * 60 * 1000;
 const MAX_BODY_BYTES = 64 * 1024;
+/** 画像付き投稿の上限。画像5MBに multipart の付随分を足した値 */
+const MAX_UPLOAD_BYTES = MAX_IMAGE_BYTES + 128 * 1024;
 const OAUTH_STATE_TTL_MS = 10 * MINUTE_MS;
 const LOGIN_CODE_TTL_MS = 5 * MINUTE_MS;
 const SESSION_TTL_MS = 30 * 24 * HOUR_MS;
@@ -55,44 +71,62 @@ export type AppDeps = {
   discordClient?: DiscordClient;
 };
 
+/**
+ * 公開APIのレビュー形。作者は表示名とアバターだけを出し、
+ * Discord の username / ID は出さない (管理APIでのみ出す)。
+ */
 type PublicReview = {
   id: number;
-  author: AuthorInfo;
+  author: { displayName: string; avatarUrl: string | null };
   rating: number;
   body: string;
+  imageUrl: string | null;
+  reactions: ReactionSummary[];
   createdAt: string;
   updatedAt: string;
 };
 
-function toPublic(r: ReviewRecord): PublicReview {
+function imageUrlOf(r: ReviewRecord): string | null {
+  return r.imagePath ? `/v1/images/${r.id}` : null;
+}
+
+function toPublic(r: ReviewRecord, reactions: ReactionSummary[] = []): PublicReview {
   return {
     id: r.id,
-    author: r.author,
+    author: { displayName: r.author.displayName, avatarUrl: r.author.avatarUrl },
     rating: r.rating,
     body: r.body,
+    imageUrl: imageUrlOf(r),
+    reactions,
     createdAt: r.createdAt.toISOString(),
     updatedAt: r.updatedAt.toISOString(),
   };
 }
 
+/** 本人向けのユーザー形。displayName は実効表示名で、Discord の ID / username は出さない */
 function toUserJson(u: UserRecord) {
   return {
     id: u.id,
-    discordId: u.discordId,
-    username: u.username,
-    displayName: u.displayName,
+    displayName: effectiveDisplayName(u),
     avatarUrl: u.avatarUrl,
+    customDisplayName: u.customDisplayName,
   };
 }
 
-function toAdminReview(r: ReviewRecord & { reportCount: number }) {
+function toAdminReview(
+  r: ReviewRecord & { reportCount: number },
+  reactions: ReactionSummary[] = [],
+) {
   return {
     id: r.id,
     itemId: r.itemId,
     userId: r.userId,
+    // 管理画面では username / Discord ID まで見せてよい
     author: r.author,
     rating: r.rating,
     body: r.body,
+    imageUrl: imageUrlOf(r),
+    reactions,
     status: r.status,
     hiddenReason: r.hiddenReason,
     shop: r.shop ?? null,
@@ -189,17 +223,30 @@ export function createApp(deps: AppDeps): Hono {
     app.use("/v1/*", cors({ origin: config.corsOrigins }));
   }
 
-  app.use(
-    "*",
-    bodyLimit({
-      maxSize: MAX_BODY_BYTES,
+  // 通常は64KB上限。画像付きの投稿・編集 (multipart) だけ上限を広げる
+  app.use("*", async (c, next) => {
+    const contentType = c.req.header("content-type") ?? "";
+    const isUpload =
+      contentType.includes("multipart/form-data") &&
+      ((c.req.method === "POST" && /^\/v1\/items\/\d+\/reviews$/.test(c.req.path)) ||
+        (c.req.method === "PATCH" && /^\/v1\/reviews\/\d+$/.test(c.req.path)));
+    const limit = bodyLimit({
+      maxSize: isUpload ? MAX_UPLOAD_BYTES : MAX_BODY_BYTES,
       onError: () =>
-        new Response(JSON.stringify(errorBody("VALIDATION_ERROR", "request body too large")), {
-          status: 400,
-          headers: { "content-type": "application/json" },
-        }),
-    }),
-  );
+        new Response(
+          JSON.stringify(
+            isUpload
+              ? errorBody("PAYLOAD_TOO_LARGE", "image must be at most 5MB")
+              : errorBody("VALIDATION_ERROR", "request body too large"),
+          ),
+          {
+            status: isUpload ? 413 : 400,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+    });
+    return limit(c, next);
+  });
 
   // 構造化リクエストログ。IPや本文は出力しない。
   app.use("*", async (c, next) => {
@@ -222,7 +269,7 @@ export function createApp(deps: AppDeps): Hono {
       if (err.code === "RATE_LIMITED" && typeof err.extra?.retryAfterSeconds === "number") {
         headers["Retry-After"] = String(Math.ceil(err.extra.retryAfterSeconds));
       }
-      const status = err.status as 400 | 401 | 403 | 404 | 409 | 429 | 500 | 503;
+      const status = err.status as 400 | 401 | 403 | 404 | 409 | 413 | 429 | 500 | 503;
       return c.json(errorBody(err.code, err.message, err.extra), status, headers);
     }
     if (err instanceof ZodError) {
@@ -289,9 +336,190 @@ export function createApp(deps: AppDeps): Hono {
     if (await repo.isUserBlocked(userId)) throw Errors.forbidden(BANNED_MESSAGE);
   }
 
-  /** 公開 GET 用: ETag + Cache-Control と If-None-Match → 304 */
-  function setCacheHeaders(c: unknown, payloadJson: string): boolean {
+  /**
+   * 公開GET用の任意認証。有効なセッションならユーザーを返し、
+   * 未認証・無効トークンでもエラーにせず null を返す (reacted 判定用)。
+   */
+  async function optionalUser(c: unknown): Promise<UserRecord | null> {
+    const auth = asReq(c).req.header("authorization") ?? "";
+    const token = auth.startsWith("Bearer ") ? auth.slice("Bearer ".length).trim() : "";
+    if (!token) return null;
+    const session = await repo.findSessionUser(sha256Hex(token));
+    return session?.user ?? null;
+  }
+
+  /** 一覧の並び順。不正値は他のクエリ検証と同じく 400 */
+  function sortParam(c: unknown): ReviewSort {
+    const raw = asReq(c).req.query("sort");
+    if (raw === undefined) return "newest";
+    return parseWith(z.enum(["newest", "rating_desc", "rating_asc"]), raw);
+  }
+
+  /** レビュー群にリアクション集計を付けて公開形にする */
+  async function toPublicList(
+    items: ReviewRecord[],
+    viewerUserId: number | null,
+  ): Promise<PublicReview[]> {
+    const reactions = await repo.getReactions(
+      items.map((r) => r.id),
+      viewerUserId,
+    );
+    return items.map((r) => toPublic(r, reactions[r.id] ?? []));
+  }
+
+  async function toPublicOne(
+    review: ReviewRecord,
+    viewerUserId: number | null,
+  ): Promise<PublicReview> {
+    const [item] = await toPublicList([review], viewerUserId);
+    return item!;
+  }
+
+  /** 管理用の一覧形 (リアクション付き) */
+  async function toAdminList(items: Array<ReviewRecord & { reportCount: number }>) {
+    const reactions = await repo.getReactions(
+      items.map((r) => r.id),
+      null,
+    );
+    return items.map((r) => toAdminReview(r, reactions[r.id] ?? []));
+  }
+
+  type UploadedImage = { bytes: Uint8Array; type: ImageType };
+  type ReviewInput = {
+    rating?: number | undefined;
+    body?: string | undefined;
+    shop?: string | undefined;
+    image: UploadedImage | null;
+    removeImage: boolean;
+  };
+
+  function parseRemoveImage(value: unknown): boolean {
+    if (value === undefined || value === null || value === "") return false;
+    if (typeof value === "boolean") return value;
+    if (typeof value === "string") {
+      const v = value.trim().toLowerCase();
+      if (["true", "1", "yes"].includes(v)) return true;
+      if (["false", "0", "no"].includes(v)) return false;
+    }
+    throw Errors.validation("removeImage must be a boolean");
+  }
+
+  async function readUploadedImage(value: unknown): Promise<UploadedImage | null> {
+    if (value === undefined || value === null || value === "") return null;
+    const file = value as { size?: unknown; name?: unknown; arrayBuffer?: unknown };
+    if (typeof file.size !== "number" || typeof file.arrayBuffer !== "function") {
+      throw Errors.validation("image must be a file");
+    }
+    // ファイル未選択のフォームは空ファイルで来るので、無しとして扱う
+    if (file.size === 0 && (file.name === "" || file.name === undefined)) return null;
+    if (file.size > MAX_IMAGE_BYTES) {
+      throw Errors.payloadTooLarge("image must be at most 5MB");
+    }
+    const bytes = new Uint8Array(
+      await (file.arrayBuffer as () => Promise<ArrayBuffer>)(),
+    );
+    if (bytes.byteLength > MAX_IMAGE_BYTES) {
+      throw Errors.payloadTooLarge("image must be at most 5MB");
+    }
+    const type = detectImageType(bytes);
+    if (!type) throw Errors.validation("image must be png, jpeg or webp");
+    return { bytes, type };
+  }
+
+  /**
+   * 投稿・編集の入力を読む。JSON と multipart/form-data の両方を受け付ける。
+   * multipart では rating / body / shop / removeImage が文字列、image がファイル。
+   */
+  async function parseReviewInput(
+    c: unknown,
+    mode: "post" | "patch",
+  ): Promise<ReviewInput> {
+    const contentType = asReq(c).req.header("content-type") ?? "";
+    const raw: Record<string, unknown> = {};
+    let image: UploadedImage | null = null;
+    let removeImage = false;
+
+    if (contentType.includes("multipart/form-data")) {
+      let form: Record<string, unknown>;
+      try {
+        form = await (
+          c as { req: { parseBody(): Promise<Record<string, unknown>> } }
+        ).req.parseBody();
+      } catch {
+        throw Errors.validation("request body must be valid multipart/form-data");
+      }
+      if (typeof form.rating === "string" && form.rating.trim() !== "") {
+        raw.rating = Number(form.rating);
+      } else if (form.rating !== undefined && form.rating !== "") {
+        raw.rating = form.rating;
+      }
+      if (form.body !== undefined) raw.body = form.body;
+      if (typeof form.shop === "string" && form.shop.trim() !== "") raw.shop = form.shop;
+      else if (form.shop !== undefined && form.shop !== "") raw.shop = form.shop;
+      removeImage = parseRemoveImage(form.removeImage);
+      image = await readUploadedImage(form.image);
+    } else {
+      const json = await readJson(c as { req: { json(): Promise<unknown> } });
+      if (typeof json !== "object" || json === null || Array.isArray(json)) {
+        throw Errors.validation("request body must be an object");
+      }
+      const obj = json as Record<string, unknown>;
+      if (obj.rating !== undefined) raw.rating = obj.rating;
+      if (obj.body !== undefined) raw.body = obj.body;
+      if (obj.shop !== undefined) raw.shop = obj.shop;
+      removeImage = parseRemoveImage(obj.removeImage);
+    }
+
+    // 画像の差し替えと削除が同時なら、差し替えを優先する
+    if (image) removeImage = false;
+
+    if (mode === "post") {
+      const input = parseWith(
+        z.object({
+          rating: ratingSchema,
+          body: bodySchema,
+          shop: shopSchema.optional(),
+        }),
+        raw,
+      );
+      return { ...input, image, removeImage };
+    }
+    const input = parseWith(
+      z
+        .object({
+          rating: ratingSchema.optional(),
+          body: bodySchema.optional(),
+          shop: shopSchema.optional(),
+        })
+        .refine(
+          (v) =>
+            v.rating !== undefined ||
+            v.body !== undefined ||
+            v.shop !== undefined ||
+            image !== null ||
+            removeImage,
+          {
+            message:
+              "at least one of rating, body, shop, image or removeImage is required",
+          },
+        ),
+      raw,
+    );
+    return { ...input, image, removeImage };
+  }
+
+  /**
+   * 公開 GET 用: ETag + Cache-Control と If-None-Match → 304。
+   * Authorization 付きの一覧は reacted が個人ごとに変わるため、共有キャッシュに載せない。
+   */
+  function setCacheHeaders(c: unknown, payloadJson: string, personalized = false): boolean {
     const req = asReq(c).req;
+    if (personalized) {
+      const res = c as { header(name: string, value: string): void };
+      res.header("Cache-Control", "private, no-store");
+      res.header("Vary", "Authorization");
+      return false;
+    }
     const etag = `"${contentHash(payloadJson)}"`;
     const res = c as { header(name: string, value: string): void };
     res.header("Cache-Control", `public, max-age=${config.cacheMaxAgeSeconds}`);
@@ -422,13 +650,46 @@ export function createApp(deps: AppDeps): Hono {
     return c.json({ user: toUserJson(user), stats });
   });
 
+  // 表示名の変更。空文字・null でカスタム表示名を解除し、Discord 表示名に戻す
+  app.patch("/v1/me", async (c) => {
+    const { user } = await requireUser(c);
+    const json = await readJson(c);
+    if (typeof json !== "object" || json === null || Array.isArray(json)) {
+      throw Errors.validation("request body must be an object");
+    }
+    const obj = json as Record<string, unknown>;
+    if (!("displayName" in obj)) {
+      throw Errors.validation("displayName is required");
+    }
+    const value = obj.displayName;
+    let customDisplayName: string | null;
+    if (value === null) {
+      customDisplayName = null;
+    } else if (typeof value === "string") {
+      const cleaned = sanitizeBody(value);
+      if (cleaned === "") {
+        customDisplayName = null;
+      } else if ([...cleaned].length > 32) {
+        throw Errors.validation("displayName must be at most 32 characters");
+      } else {
+        customDisplayName = cleaned;
+      }
+    } else {
+      throw Errors.validation("displayName must be a string or null");
+    }
+    const updated = await repo.setCustomDisplayName(user.id, customDisplayName);
+    if (!updated) throw Errors.unauthorized("login required");
+    return c.json({ user: toUserJson(updated) });
+  });
+
   app.get("/v1/me/reviews", async (c) => {
     const { user } = await requireUser(c);
     const { page, perPage } = pageParams(c);
     const { items, total } = await repo.listUserReviews(user.id, page, perPage);
+    const reviews = await toPublicList(items, user.id);
     return c.json({
-      reviews: items.map((r) => ({
-        ...toPublic(r),
+      reviews: items.map((r, i) => ({
+        ...reviews[i]!,
         itemId: r.itemId,
         shop: r.shop ?? null,
         status: r.status,
@@ -446,16 +707,19 @@ export function createApp(deps: AppDeps): Hono {
     limitOrThrow(ipBucketKey("list", c), config.rateLimits.listPerIpPerMinute, MINUTE_MS);
     const itemId = await numericParam(c, "itemId");
     const { page, perPage } = pageParams(c);
-    const { items, total } = await repo.listPublishedReviews(itemId, page, perPage);
+    const sort = sortParam(c);
+    const viewer = await optionalUser(c);
+    const { items, total } = await repo.listPublishedReviews(itemId, page, perPage, sort);
     const payload = {
-      reviews: items.map(toPublic),
+      reviews: await toPublicList(items, viewer?.id ?? null),
       page,
       perPage,
       total,
       totalPages: Math.max(1, Math.ceil(total / perPage)),
     };
     const json = JSON.stringify(payload);
-    if (setCacheHeaders(c, json)) return c.body(null, 304);
+    const personalized = asReq(c).req.header("authorization") !== undefined;
+    if (setCacheHeaders(c, json, personalized)) return c.body(null, 304);
     return c.json(payload);
   });
 
@@ -520,17 +784,21 @@ export function createApp(deps: AppDeps): Hono {
     limitOrThrow(ipBucketKey("list", c), config.rateLimits.listPerIpPerMinute, MINUTE_MS);
     const shop = parseWith(shopSchema, asReq(c).req.param("shop"));
     const { page, perPage } = pageParams(c);
-    const { items, total } = await repo.listShopReviews(shop, page, perPage);
+    const sort = sortParam(c);
+    const viewer = await optionalUser(c);
+    const { items, total } = await repo.listShopReviews(shop, page, perPage, sort);
+    const reviews = await toPublicList(items, viewer?.id ?? null);
     const payload = {
       // ショップ一覧では元商品へのリンクのために itemId を追加する
-      reviews: items.map((r) => ({ ...toPublic(r), itemId: r.itemId })),
+      reviews: items.map((r, i) => ({ ...reviews[i]!, itemId: r.itemId })),
       page,
       perPage,
       total,
       totalPages: Math.max(1, Math.ceil(total / perPage)),
     };
     const json = JSON.stringify(payload);
-    if (setCacheHeaders(c, json)) return c.body(null, 304);
+    const personalized = asReq(c).req.header("authorization") !== undefined;
+    if (setCacheHeaders(c, json, personalized)) return c.body(null, 304);
     return c.json(payload);
   });
 
@@ -542,21 +810,16 @@ export function createApp(deps: AppDeps): Hono {
     const itemId = await numericParam(c, "itemId");
     const review = await repo.findReviewByUser(itemId, user.id);
     // 削除済み (deleted) は「自分のレビューが無い」扱い (再投稿できる)
-    return c.json({ review: review && review.status !== "deleted" ? toPublic(review) : null });
+    return c.json({
+      review:
+        review && review.status !== "deleted" ? await toPublicOne(review, user.id) : null,
+    });
   });
 
   app.post("/v1/items/:itemId/reviews", async (c) => {
     const { user } = await requireUser(c);
     const itemId = await numericParam(c, "itemId");
-    const input = parseWith(
-      z.object({
-        rating: ratingSchema,
-        body: bodySchema,
-        /** 投稿元URLから採取したショップのサブドメイン (省略可) */
-        shop: shopSchema.optional(),
-      }),
-      await readJson(c),
-    );
+    const input = await parseReviewInput(c, "post");
     // BAN 照合 (投稿禁止のユーザーは新規投稿/更新ともに 403)
     await assertNotBanned(user.id);
     limitOrThrow(`post:user:${user.id}`, config.rateLimits.postPerUserPerHour, HOUR_MS);
@@ -567,21 +830,43 @@ export function createApp(deps: AppDeps): Hono {
       // バースト対策: 直近5分に同一IPから新規投稿ばかり来るのを止める
       limitOrThrow(ipBucketKey("post5", c), config.rateLimits.postPerIpPer5Min, FIVE_MIN_MS);
       limitOrThrow(ipBucketKey("post", c), config.rateLimits.postPerIpPerHour, HOUR_MS);
-      repostGuard.assertNotRepost(String(user.id), input.body);
+      repostGuard.assertNotRepost(String(user.id), input.body!);
     }
 
     // 本文の機械的スパム判定 (URL 数上限) は更新時も適用する
-    assertBodyAllowed(input.body);
+    assertBodyAllowed(input.body!);
 
-    const { review, created } = await repo.upsertReview({
-      itemId,
-      userId: user.id,
-      rating: input.rating,
-      body: input.body,
-      shop: input.shop,
-    });
-    repostGuard.record(String(user.id), review.body);
-    return c.json({ review: toPublic(review), created }, created ? 201 : 200);
+    // 画像は検証と制限を通った後で保存する。失敗したら新しいファイルを残さない
+    const oldImagePath = existing?.imagePath ?? null;
+    let newImagePath: string | null | undefined;
+    if (input.image) {
+      newImagePath = await saveImage(config.imageDir, input.image.bytes, input.image.type);
+    } else if (input.removeImage) {
+      newImagePath = null;
+    }
+    let result: { review: ReviewRecord; created: boolean };
+    try {
+      result = await repo.upsertReview({
+        itemId,
+        userId: user.id,
+        rating: input.rating!,
+        body: input.body!,
+        shop: input.shop,
+        imagePath: newImagePath,
+      });
+    } catch (e) {
+      if (newImagePath) await deleteImage(config.imageDir, newImagePath);
+      throw e;
+    }
+    // 差し替え・削除で使われなくなった旧ファイルを消す
+    if (newImagePath !== undefined && oldImagePath && oldImagePath !== newImagePath) {
+      await deleteImage(config.imageDir, oldImagePath);
+    }
+    repostGuard.record(String(user.id), result.review.body);
+    return c.json(
+      { review: await toPublicOne(result.review, user.id), created: result.created },
+      result.created ? 201 : 200,
+    );
   });
 
   app.patch("/v1/reviews/:id", async (c) => {
@@ -589,33 +874,47 @@ export function createApp(deps: AppDeps): Hono {
     const id = await numericParam(c, "id");
     // BAN 照合 (書き込みはすべて禁止。自分のレビューの削除のみ DELETE で可能にしてある)
     await assertNotBanned(user.id);
-    const input = parseWith(
-      z
-        .object({
-          rating: ratingSchema.optional(),
-          body: bodySchema.optional(),
-          /** 編集時にショップ紐付けを追加 / 更新する場合に使用 (省略時は変更しない) */
-          shop: shopSchema.optional(),
-        })
-        .refine(
-          (v) => v.rating !== undefined || v.body !== undefined || v.shop !== undefined,
-          { message: "at least one of rating, body or shop is required" },
-        ),
-      await readJson(c),
-    );
+    const input = await parseReviewInput(c, "patch");
     if (input.body !== undefined) {
       assertBodyAllowed(input.body);
       repostGuard.assertNotRepost(String(user.id), input.body);
     }
-    const res = await repo.updateOwnReview(id, user.id, {
-      rating: input.rating,
-      body: input.body,
-      shop: input.shop,
+    // 画像を保存する前に所有権を確認し、他人のレビュー向けにファイルを残さない
+    const existing = await repo.getReview(id);
+    if (!existing) throw Errors.notFound();
+    if (existing.userId !== user.id) throw Errors.forbidden();
+
+    const oldImagePath = existing.imagePath;
+    let newImagePath: string | null | undefined;
+    if (input.image) {
+      newImagePath = await saveImage(config.imageDir, input.image.bytes, input.image.type);
+    } else if (input.removeImage) {
+      newImagePath = null;
+    }
+    let res: Awaited<ReturnType<typeof repo.updateOwnReview>>;
+    try {
+      res = await repo.updateOwnReview(id, user.id, {
+        rating: input.rating,
+        body: input.body,
+        shop: input.shop,
+        imagePath: newImagePath,
+      });
+    } catch (e) {
+      if (newImagePath) await deleteImage(config.imageDir, newImagePath);
+      throw e;
+    }
+    if (!res.found || !res.owned) {
+      if (newImagePath) await deleteImage(config.imageDir, newImagePath);
+      if (!res.found) throw Errors.notFound();
+      throw Errors.forbidden();
+    }
+    if (newImagePath !== undefined && oldImagePath && oldImagePath !== newImagePath) {
+      await deleteImage(config.imageDir, oldImagePath);
+    }
+    if (input.body !== undefined) repostGuard.record(String(user.id), input.body);
+    return c.json({
+      review: res.review ? await toPublicOne(res.review, user.id) : null,
     });
-    if (!res.found) throw Errors.notFound();
-    if (!res.owned) throw Errors.forbidden();
-    if (res.owned && input.body !== undefined) repostGuard.record(String(user.id), input.body);
-    return c.json({ review: res.review ? toPublic(res.review) : null });
   });
 
   app.delete("/v1/reviews/:id", async (c) => {
@@ -624,6 +923,8 @@ export function createApp(deps: AppDeps): Hono {
     const res = await repo.deleteOwnReview(id, user.id);
     if (!res.found) throw Errors.notFound();
     if (!res.owned) throw Errors.forbidden();
+    // 削除したレビューの画像ファイルも消す (DB側のパスは削除時に消えている)
+    await deleteImage(config.imageDir, res.imagePath);
     return c.json({ ok: true });
   });
 
@@ -653,11 +954,66 @@ export function createApp(deps: AppDeps): Hono {
     return c.json({ ok: true });
   });
 
+  // 絵文字リアクション。同じ絵文字をもう一度送ると外れる
+  app.post("/v1/reviews/:id/reactions", async (c) => {
+    const { user } = await requireUser(c);
+    const id = await numericParam(c, "id");
+    limitOrThrow(ipBucketKey("reaction", c), config.rateLimits.listPerIpPerMinute, MINUTE_MS);
+    // BAN 照合 (投稿と同じ扱いで、禁止中はリアクションも付けられない)
+    await assertNotBanned(user.id);
+    const { emoji } = parseWith(
+      z.object({ emoji: z.enum(REACTION_EMOJIS) }),
+      await readJson(c),
+    );
+    const review = await repo.getReview(id);
+    if (!review || review.status !== "published") throw Errors.notFound();
+    await repo.toggleReaction(id, user.id, emoji as ReactionEmoji);
+    const reactions = await repo.getReactions([id], user.id);
+    return c.json({ reactions: reactions[id] ?? [] });
+  });
+
+  // レビュー画像の配信。公開中レビューの画像だけを返す
+  app.get("/v1/images/:reviewId", async (c) => {
+    limitOrThrow(ipBucketKey("list", c), config.rateLimits.listPerIpPerMinute, MINUTE_MS);
+    const reviewId = parseWith(itemIdSchema, asReq(c).req.param("reviewId"));
+    const review = await repo.getReview(reviewId);
+    if (!review || review.status !== "published" || !review.imagePath) {
+      throw Errors.notFound("image not found");
+    }
+    const fullPath = resolveImagePath(config.imageDir, review.imagePath);
+    if (!fullPath) throw Errors.notFound("image not found");
+    let bytes: Buffer;
+    try {
+      bytes = await fsp.readFile(fullPath);
+    } catch {
+      throw Errors.notFound("image not found");
+    }
+    const type = detectImageType(bytes);
+    if (!type) throw Errors.notFound("image not found");
+    const etag = `"${contentHash(review.imagePath)}"`;
+    c.header("Content-Type", IMAGE_CONTENT_TYPE[type]);
+    c.header("Cache-Control", `public, max-age=${config.cacheMaxAgeSeconds}`);
+    c.header("ETag", etag);
+    c.header("X-Content-Type-Options", "nosniff");
+    const inm = asReq(c).req.header("if-none-match");
+    if (inm !== undefined && inm.split(",").map((v) => v.trim()).includes(etag)) {
+      return c.body(null, 304);
+    }
+    return c.body(new Uint8Array(bytes));
+  });
+
   // --- 管理用 (ADMIN_TOKEN) ---
 
   app.use("/v1/admin/*", async (c, next) => {
     const auth = c.req.header("authorization") ?? "";
     if (!safeCompare(auth, `Bearer ${config.adminToken}`)) {
+      // 総当たり対策: 認証失敗だけを IP 単位で数え、上限を超えたら 429
+      const r = limiter.hit(
+        `admin-auth-fail:${clientIp(c) ?? "unknown"}`,
+        config.rateLimits.adminAuthFailPerIpPerMinute,
+        MINUTE_MS,
+      );
+      if (!r.allowed) throw Errors.rateLimited(r.retryAfterSeconds);
       throw Errors.unauthorized("admin token required");
     }
     await next();
@@ -705,7 +1061,7 @@ export function createApp(deps: AppDeps): Hono {
     return c.json({
       ...data,
       // 旧匿名ハッシュ等の内部値は出さず、管理表示用の形に整える
-      topReported: data.topReported.map(toAdminReview),
+      topReported: await toAdminList(data.topReported),
       disk,
       backups,
     });
@@ -736,7 +1092,7 @@ export function createApp(deps: AppDeps): Hono {
       perPage,
     });
     return c.json({
-      reviews: items.map(toAdminReview),
+      reviews: await toAdminList(items),
       page,
       perPage,
       total,
@@ -748,12 +1104,18 @@ export function createApp(deps: AppDeps): Hono {
     const id = await numericParam(c, "id");
     const { status } = parseWith(z.object({ status: adminStatusSchema }), await readJson(c));
     const hiddenReason = status === "hidden" ? "admin" : null;
+    // 削除時は画像ファイルも消すため、先に旧パスを控える
+    const before = status === "deleted" ? await repo.getReview(id) : null;
     const ok = await repo.setStatus(id, status, hiddenReason);
     if (!ok) throw Errors.notFound();
+    if (before?.imagePath) await deleteImage(config.imageDir, before.imagePath);
     const review = await repo.getReview(id);
     const reportCount = await repo.countReports(id);
+    const reactions = review ? await repo.getReactions([id], null) : {};
     return c.json({
-      review: review ? toAdminReview({ ...review, reportCount }) : null,
+      review: review
+        ? toAdminReview({ ...review, reportCount }, reactions[id] ?? [])
+        : null,
     });
   });
 
@@ -915,7 +1277,7 @@ const DASHBOARD_HTML = `<!doctype html>
         <button id="sbtn" class="btn" type="button">一覧を取得</button>
         <button id="sreset" class="ghost" type="button">条件をクリア</button>
       </div>
-      <div id="smsg" class="muted" style="margin-top:6px; font-size:12px">条件を絞らずに取得すると、全レビューを新しい順に表示します。作者はDiscordの表示名・ユーザー名・IDで検索できます。</div>
+      <div id="smsg" class="muted" style="margin-top:6px; font-size:12px">条件を絞らずに取得すると、全レビューを新しい順に表示します。作者は表示名（カスタム含む）・Discordユーザー名・IDで検索できます。</div>
       <div id="spager" class="pager"></div>
       <div id="sresults" style="margin-top:10px"></div>
     </section>
@@ -938,7 +1300,8 @@ const DASHBOARD_HTML = `<!doctype html>
   }
   function authorLabel(a) {
     if (!a) return "―";
-    return a.username ? a.displayName + " (@" + a.username + ")" : a.displayName;
+    if (!a.username) return a.displayName;
+    return a.displayName + " (@" + a.username + (a.discordId ? " / " + a.discordId : "") + ")";
   }
   function statusName(status) {
     return { published: "公開", hidden: "非表示", deleted: "削除" }[status] || status;
@@ -1061,6 +1424,14 @@ const DASHBOARD_HTML = `<!doctype html>
       link.rel = "noopener";
       var itemTd = td("");
       itemTd.appendChild(link);
+      var bodyTd = td(r.body, "clip");
+      if (r.imageUrl) {
+        var imgLink = el("a", "", " [画像]");
+        imgLink.href = r.imageUrl;
+        imgLink.target = "_blank";
+        imgLink.rel = "noopener";
+        bodyTd.appendChild(imgLink);
+      }
       row.append(
         td(String(r.id)),
         itemTd,
@@ -1069,7 +1440,7 @@ const DASHBOARD_HTML = `<!doctype html>
         td(authorLabel(r.author)),
         stTd,
         td(String(r.reportCount)),
-        td(r.body, "clip"),
+        bodyTd,
         td(r.updatedAt.slice(0, 16).replace("T", " ")),
         act
       );
@@ -1384,9 +1755,12 @@ const PRIVACY_HTML = `<!doctype html>
 
   <section><h2>2. 保存する情報</h2>
     <ul>
-      <li><strong>Discord アカウント情報</strong>: ユーザーID・ユーザー名・表示名・アバターURL。レビューの作者表示に使います。</li>
+      <li><strong>Discord アカウント情報</strong>: ユーザーID・ユーザー名・表示名・アバターURL。レビューの作者表示に使います。公開画面に出すのは表示名とアバターだけで、ユーザー名とユーザーIDは公開しません (管理画面でのみ確認します)。</li>
+      <li><strong>カスタム表示名</strong>: 本人が設定した場合、その表示名を保存して公開画面の作者表示に使います。いつでも変更・解除でき、解除すると Discord の表示名に戻ります。</li>
       <li><strong>セッション</strong>: ログイン状態を保つトークンのハッシュ値と有効期限 (トークン自体は保存しません)。</li>
       <li><strong>レビュー内容</strong>: 5段階評価 (1〜5)・本文。投稿日時 (UTC)。</li>
+      <li><strong>添付画像</strong>: レビューに画像を付けた場合、その画像ファイル (1件につき1枚、png / jpeg / webp、5MBまで) をサーバーに保存し、公開中レビューの画像として配信します。個人が特定できる内容や、公開したくないものは付けないでください。</li>
+      <li><strong>リアクション</strong>: レビューに付けた絵文字リアクションと、付けたユーザー。件数の表示と、付け外しの判定に使います。</li>
       <li><strong>ショップのサブドメイン</strong>: 投稿元 URL から採取した <code>xxx.booth.pm</code> のサブドメイン (ショップ単位の集計に使用)。</li>
       <li><strong>通報の記録</strong>: 通報されたレビューと通報したユーザー (重複通報の判定のみに使用)。</li>
       <li>ログイン制移行前の匿名レビューは、作者を「匿名ユーザー（旧）」として保持しています。</li>
@@ -1410,9 +1784,10 @@ const PRIVACY_HTML = `<!doctype html>
 
   <section><h2>5. 削除・非表示・投稿禁止</h2>
     <ul>
-      <li>自分のレビューは、ログインした状態でいつでも拡張内から削除できます。</li>
+      <li>自分のレビューは、ログインした状態でいつでも拡張内から削除できます。添付画像もあわせて削除します。画像だけを外すこともできます。</li>
+      <li>レビューが非表示になっている間は、添付画像も配信されません。管理者が削除したレビューの画像も削除します。</li>
       <li>他の利用者からの通報が一定数に達したレビューは自動で非表示になり、管理者が確認します。</li>
-      <li>悪質な投稿者に対しては、ユーザー単位で「投稿禁止 (BAN)」を登録することがあります (新規投稿・編集・通報ができなくなります)。解除の問い合わせは下記の連絡先へ。</li>
+      <li>悪質な投稿者に対しては、ユーザー単位で「投稿禁止 (BAN)」を登録することがあります (新規投稿・編集・通報・リアクションができなくなります)。解除の問い合わせは下記の連絡先へ。</li>
       <li>削除済みのレビューは論理削除のためデータベースと日次バックアップ内に一定期間残ります。</li>
     </ul>
   </section>

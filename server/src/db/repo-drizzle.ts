@@ -1,10 +1,11 @@
-import { and, avg, count, desc, eq, ilike, inArray, or, sql } from "drizzle-orm";
+import { and, asc, avg, count, desc, eq, ilike, inArray, or, sql } from "drizzle-orm";
 import { NodePgDatabase } from "drizzle-orm/node-postgres";
 import {
   authorBlocks,
   loginCodes,
   oauthStates,
   reports,
+  reviewReactions,
   reviewStats,
   reviews,
   sessions,
@@ -12,9 +13,13 @@ import {
 } from "./schema.js";
 import {
   LEGACY_AUTHOR,
+  REACTION_EMOJIS,
   type AuthorBlockRecord,
+  type ReactionEmoji,
+  type ReactionSummary,
   type ReviewRecord,
   type ReviewRepository,
+  type ReviewSort,
   type ReviewStatus,
   type Summary,
   type UserRecord,
@@ -30,12 +35,15 @@ type Row = {
   authorHash: string | null;
   rating: number;
   body: string;
+  imagePath: string | null;
   status: string;
   hiddenReason: string | null;
   createdAt: Date;
   updatedAt: Date;
   authorUsername: string | null;
+  authorDiscordId: string | null;
   authorDisplayName: string | null;
+  authorCustomDisplayName: string | null;
   authorAvatarUrl: string | null;
 };
 
@@ -50,12 +58,18 @@ function toRecord(row: Row | undefined | null): ReviewRecord | null {
       row.userId === null
         ? { ...LEGACY_AUTHOR }
         : {
-            displayName: row.authorDisplayName ?? row.authorUsername ?? "ユーザー",
+            displayName:
+              row.authorCustomDisplayName ??
+              row.authorDisplayName ??
+              row.authorUsername ??
+              "ユーザー",
             username: row.authorUsername,
+            discordId: row.authorDiscordId,
             avatarUrl: row.authorAvatarUrl,
           },
     rating: row.rating,
     body: row.body,
+    imagePath: row.imagePath ?? null,
     shop: row.shop ?? null,
     status: row.status as ReviewStatus,
     hiddenReason: row.hiddenReason,
@@ -69,6 +83,7 @@ function toUser(row: {
   discordId: string;
   username: string;
   displayName: string;
+  customDisplayName: string | null;
   avatarUrl: string | null;
 }): UserRecord {
   return {
@@ -76,8 +91,20 @@ function toUser(row: {
     discordId: row.discordId,
     username: row.username,
     displayName: row.displayName,
+    customDisplayName: row.customDisplayName ?? null,
     avatarUrl: row.avatarUrl,
   };
+}
+
+/** 一覧の並び順。同評価内は新しい順にそろえる */
+function reviewOrderBy(sort: ReviewSort = "newest") {
+  if (sort === "rating_desc") {
+    return [desc(reviews.rating), desc(reviews.createdAt), desc(reviews.id)];
+  }
+  if (sort === "rating_asc") {
+    return [asc(reviews.rating), desc(reviews.createdAt), desc(reviews.id)];
+  }
+  return [desc(reviews.createdAt), desc(reviews.id)];
 }
 
 /** 管理機能共通: 通報数。生TABLE名で書く (sql テンプレート内の列補間はテーブル名が失われるため) */
@@ -99,12 +126,15 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
         authorHash: reviews.authorHash,
         rating: reviews.rating,
         body: reviews.body,
+        imagePath: reviews.imagePath,
         status: reviews.status,
         hiddenReason: reviews.hiddenReason,
         createdAt: reviews.createdAt,
         updatedAt: reviews.updatedAt,
         authorUsername: users.username,
+        authorDiscordId: users.discordId,
         authorDisplayName: users.displayName,
+        authorCustomDisplayName: users.customDisplayName,
         authorAvatarUrl: users.avatarUrl,
       })
       .from(reviews)
@@ -156,6 +186,15 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
       return rows[0] ? toUser(rows[0]) : null;
     },
 
+    async setCustomDisplayName(userId, customDisplayName) {
+      const rows = await db
+        .update(users)
+        .set({ customDisplayName, updatedAt: new Date() })
+        .where(eq(users.id, userId))
+        .returning();
+      return rows[0] ? toUser(rows[0]) : null;
+    },
+
     async createLoginCode(input) {
       await db.insert(loginCodes).values(input);
     },
@@ -182,6 +221,7 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
           discordId: users.discordId,
           username: users.username,
           displayName: users.displayName,
+          customDisplayName: users.customDisplayName,
           avatarUrl: users.avatarUrl,
         })
         .from(sessions)
@@ -233,11 +273,11 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
 
     // --- レビュー ---
 
-    async listPublishedReviews(itemId, page, perPage) {
+    async listPublishedReviews(itemId, page, perPage, sort = "newest") {
       const where = and(eq(reviews.itemId, itemId), eq(reviews.status, "published"));
       const rows = await selectReviews()
         .where(where)
-        .orderBy(desc(reviews.createdAt), desc(reviews.id))
+        .orderBy(...reviewOrderBy(sort))
         .limit(perPage)
         .offset((page - 1) * perPage);
       const totalRows = await db.select({ total: count() }).from(reviews).where(where);
@@ -281,11 +321,11 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
       return { reviewCount: Number(row.reviewsCount), ratingSum: Number(row.ratingSum) };
     },
 
-    async listShopReviews(shop, page, perPage) {
+    async listShopReviews(shop, page, perPage, sort = "newest") {
       const where = and(eq(reviews.shop, shop), eq(reviews.status, "published"));
       const rows = await selectReviews()
         .where(where)
-        .orderBy(desc(reviews.createdAt), desc(reviews.id))
+        .orderBy(...reviewOrderBy(sort))
         .limit(perPage)
         .offset((page - 1) * perPage);
       const totalRows = await db.select({ total: count() }).from(reviews).where(where);
@@ -302,7 +342,7 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
       return toRecord(rows[0]);
     },
 
-    async upsertReview({ itemId, userId, rating, body, shop }) {
+    async upsertReview({ itemId, userId, rating, body, shop, imagePath }) {
       // 更新/新規どちらかを返すため、まず既存を探す (レース時は後段で仕上げる)
       const existing = await repo.findReviewByUser(itemId, userId);
       if (existing) {
@@ -318,6 +358,8 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
             ...(revive ? { status: "published" as const, hiddenReason: null } : {}),
             // ショップは指定があったときだけ更新 (旧データの紐付けを消さない)
             ...(shop !== undefined ? { shop } : {}),
+            // 画像も指定があったときだけ更新 (null は削除)
+            ...(imagePath !== undefined ? { imagePath } : {}),
           })
           .where(eq(reviews.id, existing.id));
         return { review: (await repo.getReview(existing.id))!, created: false };
@@ -325,7 +367,14 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
       try {
         const inserted = await db
           .insert(reviews)
-          .values({ itemId, userId, rating, body, ...(shop !== undefined ? { shop } : {}) })
+          .values({
+            itemId,
+            userId,
+            rating,
+            body,
+            imagePath: imagePath ?? null,
+            ...(shop !== undefined ? { shop } : {}),
+          })
           .returning({ id: reviews.id });
         return { review: (await repo.getReview(inserted[0]!.id))!, created: true };
       } catch (e) {
@@ -342,6 +391,7 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
                 updatedAt: new Date(),
                 ...(reviveAgain ? { status: "published" as const, hiddenReason: null } : {}),
                 ...(shop !== undefined ? { shop } : {}),
+                ...(imagePath !== undefined ? { imagePath } : {}),
               })
               .where(eq(reviews.id, again.id));
             return { review: (await repo.getReview(again.id))!, created: false };
@@ -360,25 +410,97 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
       const review = await repo.getReview(id);
       if (!review) return { found: false, owned: false, review: null };
       if (review.userId !== userId) return { found: true, owned: false, review: null };
-      const set: { rating?: number; body?: string; shop?: string; updatedAt: Date } = {
-        updatedAt: new Date(),
-      };
+      const set: {
+        rating?: number;
+        body?: string;
+        shop?: string;
+        imagePath?: string | null;
+        updatedAt: Date;
+      } = { updatedAt: new Date() };
       if (patch.rating !== undefined) set.rating = patch.rating;
       if (patch.body !== undefined) set.body = patch.body;
       if (patch.shop !== undefined) set.shop = patch.shop;
+      if (patch.imagePath !== undefined) set.imagePath = patch.imagePath;
       await db.update(reviews).set(set).where(eq(reviews.id, id));
       return { found: true, owned: true, review: await repo.getReview(id) };
     },
 
     async deleteOwnReview(id, userId) {
       const review = await repo.getReview(id);
-      if (!review) return { found: false, owned: false };
-      if (review.userId !== userId) return { found: true, owned: false };
+      if (!review) return { found: false, owned: false, imagePath: null };
+      if (review.userId !== userId) return { found: true, owned: false, imagePath: null };
       await db
         .update(reviews)
-        .set({ status: "deleted", updatedAt: new Date() })
+        .set({ status: "deleted", imagePath: null, updatedAt: new Date() })
         .where(eq(reviews.id, id));
-      return { found: true, owned: true };
+      return { found: true, owned: true, imagePath: review.imagePath };
+    },
+
+    async toggleReaction(reviewId, userId, emoji) {
+      const removed = await db
+        .delete(reviewReactions)
+        .where(
+          and(
+            eq(reviewReactions.reviewId, reviewId),
+            eq(reviewReactions.userId, userId),
+            eq(reviewReactions.emoji, emoji),
+          ),
+        )
+        .returning({ reviewId: reviewReactions.reviewId });
+      if (removed.length > 0) return false;
+      await db
+        .insert(reviewReactions)
+        .values({ reviewId, userId, emoji })
+        .onConflictDoNothing();
+      // 同時操作で既に入っていた場合も「付いている」状態として返す
+      return true;
+    },
+
+    async getReactions(reviewIds, viewerUserId) {
+      const out: Record<number, ReactionSummary[]> = {};
+      if (reviewIds.length === 0) return out;
+      const countRows = await db
+        .select({
+          reviewId: reviewReactions.reviewId,
+          emoji: reviewReactions.emoji,
+          total: count(),
+        })
+        .from(reviewReactions)
+        .where(inArray(reviewReactions.reviewId, reviewIds))
+        .groupBy(reviewReactions.reviewId, reviewReactions.emoji);
+      const mine = new Set<string>();
+      if (viewerUserId !== null) {
+        const myRows = await db
+          .select({ reviewId: reviewReactions.reviewId, emoji: reviewReactions.emoji })
+          .from(reviewReactions)
+          .where(
+            and(
+              inArray(reviewReactions.reviewId, reviewIds),
+              eq(reviewReactions.userId, viewerUserId),
+            ),
+          );
+        for (const r of myRows) mine.add(`${Number(r.reviewId)}:${r.emoji}`);
+      }
+      const byReview = new Map<number, Map<string, number>>();
+      for (const r of countRows) {
+        const reviewId = Number(r.reviewId);
+        if (!byReview.has(reviewId)) byReview.set(reviewId, new Map());
+        byReview.get(reviewId)!.set(r.emoji, Number(r.total));
+      }
+      for (const [reviewId, counts] of byReview) {
+        const summaries: ReactionSummary[] = [];
+        for (const emoji of REACTION_EMOJIS) {
+          const total = counts.get(emoji) ?? 0;
+          if (total === 0) continue;
+          summaries.push({
+            emoji: emoji as ReactionEmoji,
+            count: total,
+            reacted: mine.has(`${reviewId}:${emoji}`),
+          });
+        }
+        if (summaries.length > 0) out[reviewId] = summaries;
+      }
+      return out;
     },
 
     async addReport(reviewId, reporterUserId) {
@@ -401,7 +523,12 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
     async setStatus(reviewId, status, hiddenReason) {
       const updated = await db
         .update(reviews)
-        .set({ status, hiddenReason, updatedAt: new Date() })
+        .set({
+          status,
+          hiddenReason,
+          updatedAt: new Date(),
+          ...(status === "deleted" ? { imagePath: null } : {}),
+        })
         .where(eq(reviews.id, reviewId))
         .returning({ id: reviews.id });
       return updated.length > 0;
@@ -418,6 +545,7 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
           or(
             ilike(users.username, like),
             ilike(users.displayName, like),
+            ilike(users.customDisplayName, like),
             ilike(users.discordId, like),
           ),
         );
@@ -433,12 +561,15 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
           authorHash: reviews.authorHash,
           rating: reviews.rating,
           body: reviews.body,
+          imagePath: reviews.imagePath,
           status: reviews.status,
           hiddenReason: reviews.hiddenReason,
           createdAt: reviews.createdAt,
           updatedAt: reviews.updatedAt,
           authorUsername: users.username,
+          authorDiscordId: users.discordId,
           authorDisplayName: users.displayName,
+          authorCustomDisplayName: users.customDisplayName,
           authorAvatarUrl: users.avatarUrl,
           reportCount: REPORT_COUNT_SQL,
         })
@@ -511,12 +642,15 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
           authorHash: reviews.authorHash,
           rating: reviews.rating,
           body: reviews.body,
+          imagePath: reviews.imagePath,
           status: reviews.status,
           hiddenReason: reviews.hiddenReason,
           createdAt: reviews.createdAt,
           updatedAt: reviews.updatedAt,
           authorUsername: users.username,
+          authorDiscordId: users.discordId,
           authorDisplayName: users.displayName,
+          authorCustomDisplayName: users.customDisplayName,
           authorAvatarUrl: users.avatarUrl,
           reportCount: REPORT_COUNT_SQL,
         })
@@ -571,7 +705,7 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
         const tRows = await db.execute(
           sql`SELECT c.relname AS table, pg_total_relation_size(c.oid)::bigint AS bytes
               FROM pg_class c
-              WHERE c.relname IN ('reviews', 'reports', 'review_stats', 'users', 'sessions') AND c.relkind = 'r'`,
+              WHERE c.relname IN ('reviews', 'reports', 'review_stats', 'users', 'sessions', 'review_reactions') AND c.relkind = 'r'`,
         );
         tableSizes = (tRows.rows as Array<{ table: string; bytes: string | number }>).map((r) => ({
           table: String(r.table),
@@ -601,7 +735,9 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
           reason: authorBlocks.reason,
           createdAt: authorBlocks.createdAt,
           authorUsername: users.username,
+          authorDiscordId: users.discordId,
           authorDisplayName: users.displayName,
+          authorCustomDisplayName: users.customDisplayName,
           authorAvatarUrl: users.avatarUrl,
           // BAN解除の参照用に、このユーザーのレビュー1件 (最古) の ID を添える。
           // 注意: sql テンプレート内の列補間はテーブル名が失われるため、相関は生テーブル名で書く
@@ -618,8 +754,13 @@ export function createDrizzleRepository(db: Db): ReviewRepository {
           r.userId === null
             ? { ...LEGACY_AUTHOR }
             : {
-                displayName: r.authorDisplayName ?? r.authorUsername ?? "ユーザー",
+                displayName:
+                  r.authorCustomDisplayName ??
+                  r.authorDisplayName ??
+                  r.authorUsername ??
+                  "ユーザー",
                 username: r.authorUsername,
+                discordId: r.authorDiscordId,
                 avatarUrl: r.authorAvatarUrl,
               },
         reason: r.reason,

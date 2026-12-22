@@ -1,8 +1,12 @@
 import {
   LEGACY_AUTHOR,
+  REACTION_EMOJIS,
+  effectiveDisplayName,
   type AuthorBlockRecord,
+  type ReactionSummary,
   type ReviewRecord,
   type ReviewRepository,
+  type ReviewSort,
   type ReviewStatus,
   type UserRecord,
 } from "../../src/lib/repo.js";
@@ -20,6 +24,7 @@ type Row = {
   authorHash: string | null;
   rating: number;
   body: string;
+  imagePath?: string | null;
   status: ReviewStatus;
   hiddenReason: string | null;
   createdAt: Date;
@@ -45,6 +50,7 @@ export type MemoryDb = {
     expiresAt: Date;
   }>;
   loginCodes: Array<{ codeHash: string; userId: number; expiresAt: Date }>;
+  reactions: Array<{ reviewId: number; userId: number; emoji: string; createdAt: Date }>;
 };
 
 export function createMemoryRepository(seed?: Partial<MemoryDb>): ReviewRepository {
@@ -56,6 +62,7 @@ export function createMemoryRepository(seed?: Partial<MemoryDb>): ReviewReposito
     sessions: [],
     oauthStates: [],
     loginCodes: [],
+    reactions: [],
     ...seed,
   };
   let nextReviewId = db.reviews.reduce((m, r) => Math.max(m, r.id), 0) + 1;
@@ -73,10 +80,16 @@ export function createMemoryRepository(seed?: Partial<MemoryDb>): ReviewReposito
       userId: r.userId,
       authorHash: r.authorHash,
       author: user
-        ? { displayName: user.displayName, username: user.username, avatarUrl: user.avatarUrl }
+        ? {
+            displayName: effectiveDisplayName(user),
+            username: user.username,
+            discordId: user.discordId,
+            avatarUrl: user.avatarUrl,
+          }
         : { ...LEGACY_AUTHOR },
       rating: r.rating,
       body: r.body,
+      imagePath: r.imagePath ?? null,
       shop: r.shop ?? null,
       status: r.status,
       hiddenReason: r.hiddenReason,
@@ -84,6 +97,13 @@ export function createMemoryRepository(seed?: Partial<MemoryDb>): ReviewReposito
       updatedAt: new Date(r.updatedAt),
     };
   }
+
+  const sortReviews = (rows: Row[], sort: ReviewSort = "newest"): Row[] =>
+    rows.sort((a, b) => {
+      if (sort === "rating_desc" && b.rating !== a.rating) return b.rating - a.rating;
+      if (sort === "rating_asc" && a.rating !== b.rating) return a.rating - b.rating;
+      return b.createdAt.getTime() - a.createdAt.getTime() || b.id - a.id;
+    });
 
   const reportCount = (reviewId: number) =>
     db.reports.filter((rep) => rep.reviewId === reviewId).length;
@@ -113,7 +133,7 @@ export function createMemoryRepository(seed?: Partial<MemoryDb>): ReviewReposito
         existing.avatarUrl = profile.avatarUrl;
         return { ...existing };
       }
-      const user: UserRecord = { id: nextUserId++, ...profile };
+      const user: UserRecord = { id: nextUserId++, ...profile, customDisplayName: null };
       db.users.push(user);
       return { ...user };
     },
@@ -121,6 +141,13 @@ export function createMemoryRepository(seed?: Partial<MemoryDb>): ReviewReposito
     async getUser(id) {
       const user = userById(id);
       return user ? { ...user } : null;
+    },
+
+    async setCustomDisplayName(userId, customDisplayName) {
+      const user = userById(userId);
+      if (!user) return null;
+      user.customDisplayName = customDisplayName;
+      return { ...user };
     },
 
     async createLoginCode(input) {
@@ -183,10 +210,11 @@ export function createMemoryRepository(seed?: Partial<MemoryDb>): ReviewReposito
 
     // --- レビュー ---
 
-    async listPublishedReviews(itemId, page, perPage) {
-      const published = db.reviews
-        .filter((r) => r.itemId === itemId && r.status === "published")
-        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || b.id - a.id);
+    async listPublishedReviews(itemId, page, perPage, sort = "newest") {
+      const published = sortReviews(
+        db.reviews.filter((r) => r.itemId === itemId && r.status === "published"),
+        sort,
+      );
       return {
         items: published.slice((page - 1) * perPage, page * perPage).map(clone),
         total: published.length,
@@ -224,10 +252,11 @@ export function createMemoryRepository(seed?: Partial<MemoryDb>): ReviewReposito
       };
     },
 
-    async listShopReviews(shop, page, perPage) {
-      const published = db.reviews
-        .filter((r) => r.shop === shop && r.status === "published")
-        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || b.id - a.id);
+    async listShopReviews(shop, page, perPage, sort = "newest") {
+      const published = sortReviews(
+        db.reviews.filter((r) => r.shop === shop && r.status === "published"),
+        sort,
+      );
       return {
         items: published.slice((page - 1) * perPage, page * perPage).map(clone),
         total: published.length,
@@ -253,6 +282,7 @@ export function createMemoryRepository(seed?: Partial<MemoryDb>): ReviewReposito
         existing.rating = input.rating;
         existing.body = input.body;
         if (input.shop !== undefined) existing.shop = input.shop;
+        if (input.imagePath !== undefined) existing.imagePath = input.imagePath;
         existing.updatedAt = now;
         return { review: clone(existing), created: false };
       }
@@ -264,6 +294,7 @@ export function createMemoryRepository(seed?: Partial<MemoryDb>): ReviewReposito
         authorHash: null,
         rating: input.rating,
         body: input.body,
+        imagePath: input.imagePath ?? null,
         status: "published",
         hiddenReason: null,
         createdAt: now,
@@ -285,17 +316,50 @@ export function createMemoryRepository(seed?: Partial<MemoryDb>): ReviewReposito
       if (patch.rating !== undefined) row.rating = patch.rating;
       if (patch.body !== undefined) row.body = patch.body;
       if (patch.shop !== undefined) row.shop = patch.shop;
+      if (patch.imagePath !== undefined) row.imagePath = patch.imagePath;
       row.updatedAt = new Date();
       return { found: true, owned: true, review: clone(row) };
     },
 
     async deleteOwnReview(id, userId) {
       const row = byId(id);
-      if (!row) return { found: false, owned: false };
-      if (row.userId !== userId) return { found: true, owned: false };
+      if (!row) return { found: false, owned: false, imagePath: null };
+      if (row.userId !== userId) return { found: true, owned: false, imagePath: null };
+      const imagePath = row.imagePath ?? null;
       row.status = "deleted";
+      row.imagePath = null;
       row.updatedAt = new Date();
-      return { found: true, owned: true };
+      return { found: true, owned: true, imagePath };
+    },
+
+    async toggleReaction(reviewId, userId, emoji) {
+      const i = db.reactions.findIndex(
+        (r) => r.reviewId === reviewId && r.userId === userId && r.emoji === emoji,
+      );
+      if (i >= 0) {
+        db.reactions.splice(i, 1);
+        return false;
+      }
+      db.reactions.push({ reviewId, userId, emoji, createdAt: new Date() });
+      return true;
+    },
+
+    async getReactions(reviewIds, viewerUserId) {
+      const out: Record<number, ReactionSummary[]> = {};
+      for (const reviewId of reviewIds) {
+        const summaries: ReactionSummary[] = [];
+        for (const emoji of REACTION_EMOJIS) {
+          const rows = db.reactions.filter((r) => r.reviewId === reviewId && r.emoji === emoji);
+          if (rows.length === 0) continue;
+          summaries.push({
+            emoji,
+            count: rows.length,
+            reacted: viewerUserId !== null && rows.some((r) => r.userId === viewerUserId),
+          });
+        }
+        if (summaries.length > 0) out[reviewId] = summaries;
+      }
+      return out;
     },
 
     async addReport(reviewId, reporterUserId) {
@@ -322,6 +386,7 @@ export function createMemoryRepository(seed?: Partial<MemoryDb>): ReviewReposito
       if (!row) return false;
       row.status = status;
       row.hiddenReason = hiddenReason;
+      if (status === "deleted") row.imagePath = null;
       row.updatedAt = new Date();
       return true;
     },
@@ -341,8 +406,8 @@ export function createMemoryRepository(seed?: Partial<MemoryDb>): ReviewReposito
             const user = userById(r.userId);
             if (!user) return false;
             const q = authorQuery.toLowerCase();
-            const hit = [user.username, user.displayName, user.discordId].some((v) =>
-              v.toLowerCase().includes(q),
+            const hit = [user.username, user.displayName, user.customDisplayName ?? "", user.discordId].some(
+              (v) => v.toLowerCase().includes(q),
             );
             if (!hit) return false;
           }
@@ -425,8 +490,9 @@ export function createMemoryRepository(seed?: Partial<MemoryDb>): ReviewReposito
             userId: b.userId,
             author: user
               ? {
-                  displayName: user.displayName,
+                  displayName: effectiveDisplayName(user),
                   username: user.username,
+                  discordId: user.discordId,
                   avatarUrl: user.avatarUrl,
                 }
               : { ...LEGACY_AUTHOR },

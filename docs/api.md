@@ -10,16 +10,17 @@ Base URL: Cloudflare Tunnel で公開した `https://<API_DOMAIN>` (docker-compo
   { "error": { "code": "VALIDATION_ERROR", "message": "..." } }
   ```
 - ステータスコード:
-  - `400 VALIDATION_ERROR` — 入力の型・範囲・文字数違反、不正JSON、本文過大(64KB超)
+  - `400 VALIDATION_ERROR` — 入力の型・範囲・文字数違反、不正JSON、本文過大(64KB超)、画像形式違反
+  - `413 PAYLOAD_TOO_LARGE` — 添付画像が5MB超
   - `401 UNAUTHORIZED` — 未ログイン・セッション失効、管理APIのトークン不正
   - `403 FORBIDDEN` — 他人のレビューへの編集/削除、自分のレビューの通報、BAN中ユーザーの投稿・編集・通報
   - `404 NOT_FOUND` — 存在しないレビュー/ルート
   - `409 CONFLICT` / `ALREADY_REPORTED` — 同一本文の連投、同一ユーザーの重複通報
   - `429 RATE_LIMITED` — レート制限超過(レスポンスヘッダに `Retry-After`)
   - `503 SERVICE_UNAVAILABLE` — Discord未設定時のログイン開始。`/healthz` のDB障害も503
-- 公開GET (一覧・集計・ratings・ショップ) は未ログインで可。投稿・編集・削除・通報・mine・me はログイン必須。
-- 一覧・集計は `ETag` と `Cache-Control: public, max-age=60` を返す。`If-None-Match` が一致すると `304`。
-- 全リクエスト 64KB ボディ上限。
+- 公開GET (一覧・集計・ratings・ショップ・画像) は未ログインで可。投稿・編集・削除・通報・リアクション・mine・me はログイン必須。
+- 一覧・集計は `ETag` と `Cache-Control: public, max-age=60` を返す。`If-None-Match` が一致すると `304`。ただしレビュー一覧に `Authorization` を付けた場合は、リアクションの `reacted` が個人ごとに変わるため `Cache-Control: private, no-store` になる。
+- リクエストボディは通常64KB上限。画像付きの投稿・編集 (multipart) だけ、画像5MB分まで受け付ける。
 
 ### 認証
 
@@ -33,7 +34,9 @@ Base URL: Cloudflare Tunnel で公開した `https://<API_DOMAIN>` (docker-compo
 
 トークン・ログインコード・OAuth state はいずれも不透明なランダム値で、DBには SHA-256 ハッシュのみ保存する。ログインコードは5分、OAuth state は10分で失効し、どちらも一回限り。
 
-レビューの作者表示は `author: { displayName, username, avatarUrl }` 形式。ログイン制移行前の旧匿名レビューは `displayName` が「匿名ユーザー（旧）」で、`username` / `avatarUrl` は `null`。
+レビューの作者表示は `author: { displayName, avatarUrl }` 形式で、Discord の username / ID は公開APIに出さない (管理APIでのみ出す)。ログイン制移行前の旧匿名レビューは `displayName` が「匿名ユーザー（旧）」で、`avatarUrl` は `null`。
+
+レビューを返すレスポンスには、共通で `imageUrl` (添付画像のURL。無ければ `null`) と `reactions` (絵文字リアクションの集計) が付く。`reactions` は件数が1以上の絵文字だけを、許可セット順 (👍 ❤️ 😂 😮 😢 🎉) で返す。各要素は `{ "emoji": "👍", "count": 2, "reacted": false }` 形式で、`reacted` は閲覧中のユーザーが付けているかどうか。公開一覧では任意認証で、`Authorization` が有効なら `reacted` を判定し、無効でも `200` で `reacted: false` になる。
 
 ---
 
@@ -71,9 +74,11 @@ Discord からの戻り先。Query: `code` と `state` (サーバー生成分)�
 {
   "token": "...",
   "expiresAt": "...",
-  "user": { "id": 1, "discordId": "123...", "username": "takadan", "displayName": "たかだん", "avatarUrl": "https://..." }
+  "user": { "id": 1, "displayName": "たかだん", "avatarUrl": "https://...", "customDisplayName": null }
 }
 ```
+
+`user.displayName` は実効表示名 (カスタム表示名があればそちら、無ければ Discord 表示名)。`customDisplayName` は未設定なら `null`。Discord の username / ID は返さない。
 
 コードが不正・期限切れ・使用済みなら `401`。
 
@@ -86,11 +91,22 @@ Bearer 必須。セッションを失効させる。Response `{ "ok": true }`。
 Bearer 必須。自分のプロフィールと集計 (公開レビューのみ)。
 
 ```json
-{ "user": { "id": 1, "discordId": "123...", "username": "takadan", "displayName": "たかだん", "avatarUrl": "https://..." },
+{ "user": { "id": 1, "displayName": "たかだん", "avatarUrl": "https://...", "customDisplayName": null },
   "stats": { "reviewCount": 12, "averageRating": 4.08 } }
 ```
 
 レビュー0件のとき `averageRating` は `null`。未認証は `401`。
+
+## PATCH `/v1/me`
+
+Bearer 必須。表示名を変更する。Body: `{ "displayName": "新しい名前" }`。
+
+- 前後の空白を取り除いたうえで1〜32文字なら、カスタム表示名として設定する
+- 空文字または `null` でカスタム表示名を解除し、Discord 表示名に戻る
+- 32文字超・型違い・`displayName` 未指定は `400`
+- ログイン時の Discord 表示名の同期で、カスタム表示名は上書きされない
+
+Response `{ "user": { "id": 1, "displayName": "新しい名前", "avatarUrl": "https://...", "customDisplayName": "新しい名前" } }`。
 
 ## GET `/v1/me/reviews`
 
@@ -98,8 +114,9 @@ Bearer 必須。自分のレビュー一覧 (全ステータス、新しい順)�
 
 ```json
 { "reviews": [{ "id": 1, "itemId": 123, "shop": "nico25", "status": "published",
-                "author": { "displayName": "たかだん", "username": "takadan", "avatarUrl": "https://..." },
-                "rating": 5, "body": "...", "createdAt": "...", "updatedAt": "..." }],
+                "author": { "displayName": "たかだん", "avatarUrl": "https://..." },
+                "rating": 5, "body": "...", "imageUrl": null, "reactions": [],
+                "createdAt": "...", "updatedAt": "..." }],
   "page": 1, "perPage": 10, "total": 1, "totalPages": 1 }
 ```
 
@@ -107,18 +124,21 @@ Bearer 必須。自分のレビュー一覧 (全ステータス、新しい順)�
 
 ## GET `/v1/items/{itemId}/reviews`
 
-公開中レビューの一覧(新しい順)。`status=published` のみ。未ログイン可。
+公開中レビューの一覧。`status=published` のみ。未ログイン可 (`Authorization` を付けると `reactions[].reacted` が判定される)。
 
 Query:
 - `page` — 1始まり (default 1)
 - `perPage` — default 10 / max 50 (.env 変更可)
+- `sort` — `newest` (既定) / `rating_desc` (評価の高い順) / `rating_asc` (評価の低い順)。同評価内は新しい順。不正値は `400`
 
 Response `200`:
 ```json
 {
   "reviews": [
-    { "id": 1, "author": { "displayName": "たかだん", "username": "takadan", "avatarUrl": "https://..." },
-      "rating": 5, "body": "とても良かった", "createdAt": "...", "updatedAt": "..." }
+    { "id": 1, "author": { "displayName": "たかだん", "avatarUrl": "https://..." },
+      "rating": 5, "body": "とても良かった", "imageUrl": "/v1/images/1",
+      "reactions": [{ "emoji": "👍", "count": 2, "reacted": false }],
+      "createdAt": "...", "updatedAt": "..." }
   ],
   "page": 1, "perPage": 10, "total": 12, "totalPages": 2
 }
@@ -153,7 +173,7 @@ Response `200`:
 
 ## GET `/v1/shops/{shop}/reviews`
 
-ショップの公開レビュー一覧。`page` / `perPage` に対応。item 側の一覧と異なり、各レビューに元商品へのリンク用 `itemId` が付く。
+ショップの公開レビュー一覧。`page` / `perPage` / `sort` (`newest` / `rating_desc` / `rating_asc`) に対応。item 側の一覧と異なり、各レビューに元商品へのリンク用 `itemId` が付く。任意認証と `reactions` の扱いは商品側の一覧と同じ。
 
 ## GET `/v1/items/{itemId}/mine`
 
@@ -169,14 +189,19 @@ Response `200`:
 
 投稿。Bearer 必須。同一 (item_id, ユーザー) が存在する場合は**更新**として扱う(JSON `created:false`、`200`)。新規は `201`。1商品1ユーザー1レビュー。
 
-Body:
+Body は JSON と `multipart/form-data` の両方を受け付ける。
+
 ```json
 { "rating": 5, "body": "プレーンテキスト", "shop": "nico25" }
 ```
 
-- `body`: 制御文字/ゼロ幅文字を除去した後、`MIN_BODY_LEN`(初期10)〜 `MAX_BODY_LEN`(初期2000)文字。URLは最大1個。同一本文の32分以内の連投は `409`
+multipart の場合は `rating` / `body` / `shop` / `removeImage` を文字列フィールド、`image` をファイルフィールドで送る。
+
+- `body`: 制御文字/ゼロ幅文字を除去した後、`MIN_BODY_LEN`(初期1)〜 `MAX_BODY_LEN`(初期2000)文字。URLは最大1個。同一本文の32分以内の連投は `409`
 - `rating`: 1〜5 の整数
 - `shop`: 任意。投稿元URLのショップサブドメイン (BOOTH ショップ集計用)。省略時は既存値を変更しない
+- `image`: 任意 (multipart のみ)。レビュー1件に1枚。png / jpeg / webp のみで、マジックバイトで判定する。上限5MB。形式違反は `400`、サイズ超過は `413`
+- `removeImage`: 任意。再投稿 (更新) のときに `true` を送ると、付いている画像を外す。`image` と同時なら差し替えを優先する。画像の指定が無ければ既存画像はそのまま残る
 - BAN中ユーザーは `403`
 
 注意: 管理者/通報により非表示にされたレビューは再投稿で復活しない。削除済みからの再投稿は公開に戻る。
@@ -185,16 +210,21 @@ Body:
 
 編集。Bearer 必須で本人のみ。他人のレビュー → `403 FORBIDDEN`。存在しない → `404`。BAN中は `403`。
 
-Body (どちらか最低1項目)：
+Body は JSON と `multipart/form-data` の両方を受け付ける (最低1項目)。
+
 ```json
-{ "rating": 3, "body": "...", "shop": "nico25" }
+{ "rating": 3, "body": "...", "shop": "nico25", "removeImage": true }
 ```
+
+- `image` (multipart のファイル) で画像を差し替える。旧ファイルは削除される
+- `removeImage: true` で画像を外す。ファイルも削除される
+- 画像の指定が無ければ既存画像はそのまま残る
 
 Response `{ "review": { ... } }`
 
 ## DELETE `/v1/reviews/{id}`
 
-Bearer 必須で本人のみ。削除は `status='deleted'` への論理削除(物理削除はしない)。他人 → `403`。存在しない → `404`。BAN中でも削除は可能。
+Bearer 必須で本人のみ。削除は `status='deleted'` への論理削除(物理削除はしない)。添付画像のファイルは削除する。他人 → `403`。存在しない → `404`。BAN中でも削除は可能。
 
 ## POST `/v1/reviews/{id}/report`
 
@@ -208,22 +238,45 @@ Bearer 必須で本人のみ。削除は `status='deleted'` への論理削除(�
 
 Response `{ "ok": true }`(通報数は応答しない)
 
+## POST `/v1/reviews/{id}/reactions`
+
+絵文字リアクションの付け外し。Bearer 必須。Body: `{ "emoji": "👍" }`。
+
+- 使える絵文字は 👍 ❤️ 😂 😮 😢 🎉 のみ。それ以外は `400`
+- 同じ絵文字をもう一度送ると外れる (トグル)。1ユーザーが同じレビューに同じ絵文字を付けられるのは1回まで
+- 存在しない・非公開 (hidden / deleted) のレビューは `404`
+- BAN中ユーザーは投稿と同じ扱いで `403`
+
+Response `{ "reactions": [{ "emoji": "👍", "count": 2, "reacted": true }] }` (件数が1以上の絵文字だけ、許可セット順)。
+
+## GET `/v1/images/{reviewId}`
+
+レビューに添付された画像の配信。未ログイン可。レビューの `imageUrl` がこの形式 (`/v1/images/<reviewId>`) で返る。
+
+- 公開中レビューの画像だけを返す。画像が無い・レビューが非公開・存在しない場合は `404`
+- `Content-Type` は実形式 (png / jpeg / webp) に合わせ、`Cache-Control: public, max-age=60` と `ETag` を付ける。`If-None-Match` が一致すると `304`
+
 ---
 
 ## 管理用 API
 
 すべて `Authorization: Bearer <ADMIN_TOKEN>` 必須。不足 → `401`。
 
+認証失敗は IP あたり `RATE_LIMIT_ADMIN_AUTH_FAIL_PER_IP_PER_MINUTE` (既定10回/分) を超えると `429` になる。
+
 ### GET `/v1/admin/reviews`
 
-Query: `status`(`published|hidden|deleted`)、`itemId`、`query`(本文部分一致, 最大200文字)、`author`(Discord username / 表示名 / Discord ID の部分一致)、`order`(`created`=既定 / `reports`=通報数の多い順)、`page`、`perPage`。
+Query: `status`(`published|hidden|deleted`)、`itemId`、`query`(本文部分一致, 最大200文字)、`author`(Discord username / 表示名・カスタム表示名 / Discord ID の部分一致)、`order`(`created`=既定 / `reports`=通報数の多い順)、`page`、`perPage`。
+
+管理APIでは作者の `username` / `discordId` も返す (公開APIでは出さない)。
 
 ```json
 {
   "reviews": [
     { "id": 1, "itemId": 123, "userId": 1,
-      "author": { "displayName": "たかだん", "username": "takadan", "avatarUrl": "https://..." },
-      "rating": 5, "body": "...", "status": "published", "hiddenReason": null, "shop": "nico25",
+      "author": { "displayName": "たかだん", "username": "takadan", "discordId": "123...", "avatarUrl": "https://..." },
+      "rating": 5, "body": "...", "imageUrl": null, "reactions": [],
+      "status": "published", "hiddenReason": null, "shop": "nico25",
       "reportCount": 0, "createdAt": "...", "updatedAt": "..." }
   ],
   "page": 1, "perPage": 10, "total": 1, "totalPages": 1
@@ -234,7 +287,7 @@ Query: `status`(`published|hidden|deleted`)、`itemId`、`query`(本文部分一
 
 ### PATCH `/v1/admin/reviews/{id}`
 
-非表示・復活・削除(物理削除はしない)。
+非表示・復活・削除(物理削除はしない)。`deleted` にすると添付画像のファイルも削除する。非表示の間は画像も配信されないが、ファイルは残り、復活すると再び配信される。
 
 Body:
 ```json
@@ -290,6 +343,7 @@ Response: 更新後のレビュー(通報数を含む)。
 | ユーザーあたり通報 | 10回/時間 |
 | IP あたり一覧・集計のGET | 120回/分 |
 | IP あたり mine / exchange | 30回/分 |
+| IP あたりリアクション | 120回/分 (一覧GETと同じ上限) |
 | IP あたり管理stats・BAN操作 | 20回/分 |
 
 自分のレビューの書き直し (再投稿) には IP の新規投稿制限は適用されない。

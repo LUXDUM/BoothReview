@@ -37,9 +37,11 @@ describe("POST /v1/items/:id/reviews", () => {
     expect(data.created).toBe(true);
     expect(data.review).toEqual({
       id: expect.any(Number),
-      author: { displayName: "alice", username: "alice", avatarUrl: null },
+      author: { displayName: "alice", avatarUrl: null },
       rating: 4,
       body: "素晴らしい商品でした",
+      imageUrl: null,
+      reactions: [],
       createdAt: expect.any(String),
       updatedAt: expect.any(String),
     });
@@ -248,7 +250,6 @@ describe("list / summary", () => {
     const list = await (await legacyApp.request("/v1/items/42/reviews")).json();
     expect(list.reviews[0].author).toEqual({
       displayName: "匿名ユーザー（旧）",
-      username: null,
       avatarUrl: null,
     });
     expect(JSON.stringify(list)).not.toContain("a".repeat(64));

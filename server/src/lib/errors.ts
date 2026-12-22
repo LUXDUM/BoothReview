@@ -8,6 +8,7 @@ export type ErrorCode =
   | "CONFLICT"
   | "ALREADY_REPORTED"
   | "RATE_LIMITED"
+  | "PAYLOAD_TOO_LARGE"
   | "SERVICE_UNAVAILABLE"
   | "INTERNAL_ERROR";
 
@@ -19,6 +20,7 @@ const STATUS_BY_CODE: Record<ErrorCode, number> = {
   CONFLICT: 409,
   ALREADY_REPORTED: 409,
   RATE_LIMITED: 429,
+  PAYLOAD_TOO_LARGE: 413,
   SERVICE_UNAVAILABLE: 503,
   INTERNAL_ERROR: 500,
 };
@@ -51,6 +53,8 @@ export const Errors = {
     new AppError("RATE_LIMITED", "too many requests, please retry later", {
       retryAfterSeconds,
     }),
+  payloadTooLarge: (message = "request body too large") =>
+    new AppError("PAYLOAD_TOO_LARGE", message),
   internal: (message = "internal server error") =>
     new AppError("INTERNAL_ERROR", message),
   serviceUnavailable: (message = "service unavailable") =>

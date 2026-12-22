@@ -36,6 +36,13 @@
       "when": 1797934156713,
       "tag": "0004_discord_oauth_login",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1798000000000,
+      "tag": "0005_custom_name_reactions_images",
+      "breakpoints": true
     }
   ]
 }

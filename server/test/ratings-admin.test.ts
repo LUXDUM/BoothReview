@@ -71,13 +71,17 @@ describe("一括評価 API (GET /v1/items/ratings)", () => {
 });
 
 describe("公開レビューの作者表示", () => {
-  it("『author』でDiscord表示名・ユーザー名を返す", async () => {
+  it("公開APIの author は表示名とアバターだけで、username / Discord ID を出さない", async () => {
     const res = await app.request("/v1/items/8711621/reviews");
     const d = (await res.json()) as {
-      reviews: Array<{ author: { displayName: string; username: string } }>;
+      reviews: Array<{ author: Record<string, unknown> }>;
     };
-    expect(d.reviews.map((r) => r.author.username).sort()).toEqual(["alice", "bob"]);
+    expect(d.reviews.map((r) => r.author.displayName).sort()).toEqual(["alice", "bob"]);
+    for (const r of d.reviews) {
+      expect(Object.keys(r.author).sort()).toEqual(["avatarUrl", "displayName"]);
+    }
     expect(JSON.stringify(d)).not.toContain("authorHash");
+    expect(JSON.stringify(d)).not.toContain("discordId");
   });
 });
 

@@ -911,11 +911,11 @@ export function createApp(deps: AppDeps): Hono {
     const input = await parseReviewInput(c, "post");
     // BAN 照合 (投稿禁止のユーザーは新規投稿/更新ともに 403)
     await assertNotBanned(user.id);
-    limitOrThrow(`post:user:${user.id}`, config.rateLimits.postPerUserPerHour, HOUR_MS);
 
-    // 自分のレビューの書き直し (upsert の更新経路) はバースト制限・連投判定の対象外
+    // 自分のレビューの書き直し (upsert の更新経路) は連投制限の対象外
     const existing = await repo.findReviewByUser(itemId, user.id);
     if (!existing) {
+      limitOrThrow(`post:user:${user.id}`, config.rateLimits.postPerUserPerHour, HOUR_MS);
       // バースト対策: 直近5分に同一IPから新規投稿ばかり来るのを止める
       limitOrThrow(ipBucketKey("post5", c), config.rateLimits.postPerIpPer5Min, FIVE_MIN_MS);
       limitOrThrow(ipBucketKey("post", c), config.rateLimits.postPerIpPerHour, HOUR_MS);
@@ -945,7 +945,8 @@ export function createApp(deps: AppDeps): Hono {
     }
     // 差し替えで使われなくなった旧ファイルを消す
     await deleteImages(result.removedImagePaths);
-    repostGuard.record(String(user.id), result.review.body);
+    // 連投判定の記録は新規投稿のみ (編集で記録すると次の新規投稿を誤って止める)
+    if (result.created) repostGuard.record(String(user.id), result.review.body);
     return c.json(
       { review: await toPublicOne(result.review, user.id), created: result.created },
       result.created ? 201 : 200,
@@ -958,9 +959,9 @@ export function createApp(deps: AppDeps): Hono {
     // BAN 照合 (書き込みはすべて禁止。自分のレビューの削除のみ DELETE で可能にしてある)
     await assertNotBanned(user.id);
     const input = await parseReviewInput(c, "patch");
+    // 編集に連投制限はかけない (URL数などのスパム判定のみ)
     if (input.body !== undefined) {
       assertBodyAllowed(input.body);
-      repostGuard.assertNotRepost(String(user.id), input.body);
     }
     // 画像を保存する前に所有権を確認し、他人のレビュー向けにファイルを残さない
     const existing = await repo.getReview(id);
@@ -1003,7 +1004,6 @@ export function createApp(deps: AppDeps): Hono {
     }
     // 保持対象から外れた画像ファイルを消す
     await deleteImages(res.removedImagePaths);
-    if (input.body !== undefined) repostGuard.record(String(user.id), input.body);
     return c.json({
       review: res.review ? await toPublicOne(res.review, user.id) : null,
     });

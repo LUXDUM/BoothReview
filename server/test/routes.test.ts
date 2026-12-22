@@ -77,14 +77,20 @@ describe("POST /v1/items/:id/reviews", () => {
     ).toBe(400);
   });
 
-  it("rate-limits per user after the configured count", async () => {
+  it("rate-limits new posts per user, but edits are unlimited", async () => {
     const limited = setupApp({ RATE_LIMIT_POST_PER_USER_PER_HOUR: "2" });
     const u = await loginAs(limited.repo, "2001", "limited");
-    const post = () =>
-      postReview(limited.app, u.headers, 12345, { rating: 3, body: "0123456789abc" });
-    await post();
-    expect((await post()).status).toBe(200);
-    const third = await post();
+    const post = (itemId: number) =>
+      postReview(limited.app, u.headers, itemId, {
+        rating: 3,
+        body: `0123456789abc-${itemId}`,
+      });
+    await post(12345);
+    // 同じ商品への再投稿は編集扱いで、連投制限にかからない
+    expect((await post(12345)).status).toBe(200);
+    expect((await post(12345)).status).toBe(200);
+    expect((await post(22222)).status).toBe(201);
+    const third = await post(33333);
     expect(third.status).toBe(429);
     expect(await third.text()).toContain("RATE_LIMITED");
   });

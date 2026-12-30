@@ -616,6 +616,9 @@ export function createApp(deps: AppDeps): Hono {
     }
   });
 
+  // 紹介LP (公開・静的・外部リソース無し)。レビュー閲覧自体は拡張からのみ
+  app.get("/", (c) => c.html(LANDING_HTML));
+
   // プライバシーポリシー (公開・静的・外部リソース無し)
   app.get("/privacy", (c) => c.html(PRIVACY_HTML));
 
@@ -1803,6 +1806,270 @@ const DASHBOARD_HTML = `<!doctype html>
   if (saved) boot(saved); else showLogin();
 })();
 </script>
+</body>
+</html>`;
+
+/**
+ * 紹介LP (公開静的ページ)。レビュー閲覧自体は拡張からのみで、ここは案内だけ。
+ * - 外部スクリプト/字体/画像なし・インラインCSSのみ・JSなし。本文は全て静的固定文字列
+ */
+const LANDING_HTML = `<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BOOTHReview — BOOTH商品ページに星評価とレビューを表示するChrome拡張</title>
+<meta name="description" content="BOOTHReviewは、BOOTHの商品ページに星評価と第三者レビューを表示・投稿できるChrome拡張です。BOOTHとは無関係の個人運営です。">
+<style>
+  :root { color-scheme: light; }
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; background: #f5f6f8; color: #222; font-size: 16px; line-height: 1.7; }
+  a { color: #0069b4; }
+  a:focus-visible, summary:focus-visible { outline: 3px solid #e8a013; outline-offset: 2px; }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 0 20px; }
+  header { background: #173a5e; color: #fff; }
+  .header-in { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding-top: 12px; padding-bottom: 12px; }
+  .logo { font-size: 18px; font-weight: 700; letter-spacing: .02em; }
+  .logo span { color: #f2b63c; }
+  header nav { display: flex; gap: 18px; font-size: 14px; }
+  header nav a { color: #fff; text-decoration: none; }
+  header nav a:hover { text-decoration: underline; }
+  .hero { padding: 44px 0 52px; }
+  .hero-grid { display: grid; grid-template-columns: 1.05fr .95fr; gap: 44px; align-items: center; }
+  .eyebrow { display: inline-block; background: #e3ecf5; color: #173a5e; font-size: 13px; font-weight: 700; border-radius: 999px; padding: 3px 12px; margin: 0 0 16px; }
+  h1 { font-size: 38px; line-height: 1.35; margin: 0 0 16px; color: #173a5e; }
+  .phrase { white-space: nowrap; }
+  .lead { font-size: 17px; margin: 0 0 24px; color: #333; }
+  .cta { display: inline-block; background: #0074c8; color: #fff; font-weight: 700; text-decoration: none; border-radius: 10px; padding: 13px 24px; font-size: 16px; }
+  .cta:hover { background: #005a9e; }
+  .cta-note { font-size: 13px; color: #4b5563; margin: 10px 0 0; }
+  .mock { background: #fff; border: 1px solid #d9dee6; border-radius: 14px; box-shadow: 0 12px 32px rgba(23,58,94,.14); overflow: hidden; }
+  .mock-bar { display: flex; align-items: center; gap: 10px; background: #eef0f3; padding: 9px 14px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: #c3cad4; flex: none; }
+  .mock-url { background: #fff; border: 1px solid #d9dee6; border-radius: 6px; font-size: 12px; color: #4b5563; padding: 2px 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mock-body { padding: 18px; }
+  .mock-item { display: flex; gap: 14px; padding-bottom: 16px; border-bottom: 1px solid #e2e5ea; }
+  .mock-thumb { flex: none; width: 84px; height: 84px; border-radius: 10px; background: linear-gradient(135deg, #dbe7f2, #b9d2e8); color: #173a5e; font-size: 12px; font-weight: 700; display: flex; align-items: center; justify-content: center; text-align: center; }
+  .mock-name { font-weight: 700; margin: 2px 0 4px; }
+  .mock-sub { font-size: 13px; color: #4b5563; margin: 0; }
+  .panel { margin-top: 16px; border: 1px solid #e2e5ea; border-radius: 10px; padding: 14px 16px; }
+  .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .panel-title { font-weight: 700; color: #173a5e; }
+  .badge { font-size: 11px; font-weight: 700; color: #173a5e; background: #fdeecb; border-radius: 999px; padding: 2px 9px; }
+  .stars { color: #e8a013; font-size: 20px; letter-spacing: 2px; }
+  .avg { font-size: 13px; color: #4b5563; margin-left: 8px; }
+  .review { border-top: 1px solid #eef0f3; padding: 10px 0 2px; margin-top: 10px; }
+  .review-who { font-size: 13px; font-weight: 700; }
+  .review-stars { color: #e8a013; font-size: 14px; letter-spacing: 1px; margin-left: 8px; }
+  .review p { font-size: 14px; margin: 3px 0 6px; }
+  .chips { font-size: 13px; color: #4b5563; }
+  .chips span { border: 1px solid #e2e5ea; border-radius: 999px; padding: 1px 9px; margin-right: 6px; }
+  section.block { padding: 44px 0; }
+  section.block.alt { background: #fff; border-top: 1px solid #e2e5ea; border-bottom: 1px solid #e2e5ea; }
+  h2 { font-size: 26px; color: #173a5e; margin: 0 0 8px; }
+  .section-lead { color: #4b5563; margin: 0 0 26px; }
+  .steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+  .step, .feature { background: #fff; border: 1px solid #e2e5ea; border-radius: 12px; padding: 20px; }
+  .alt .feature { background: #f5f6f8; }
+  .step-num { display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; border-radius: 50%; background: #173a5e; color: #fff; font-weight: 700; margin-bottom: 10px; }
+  .step h3, .feature h3 { font-size: 16px; margin: 0 0 6px; color: #173a5e; }
+  .step p, .feature p { font-size: 14px; margin: 0; color: #333; }
+  .features { display: grid; grid-template-columns: repeat(4, 1fr); gap: 18px; }
+  .mid-cta { text-align: center; padding: 40px 0 4px; }
+  .safety { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 36px; margin: 0; padding-left: 1.3em; }
+  .safety li { margin: 6px 0; }
+  .faq details { background: #fff; border: 1px solid #e2e5ea; border-radius: 10px; padding: 14px 18px; margin-bottom: 10px; }
+  .faq summary { font-weight: 700; color: #173a5e; cursor: pointer; }
+  .faq details p { margin: 10px 0 2px; font-size: 15px; }
+  .bottom-cta { background: #173a5e; color: #fff; text-align: center; padding: 48px 20px; }
+  .bottom-cta h2 { color: #fff; }
+  .bottom-cta p { margin: 0 auto 22px; max-width: 640px; }
+  .bottom-cta .cta-note { color: #d7e3f0; }
+  footer { padding: 28px 0 40px; font-size: 14px; color: #4b5563; }
+  footer nav { display: flex; flex-wrap: wrap; gap: 8px 22px; margin-bottom: 12px; }
+  footer p { margin: 0; }
+  @media (max-width: 820px) {
+    .hero { padding: 28px 0 36px; }
+    .hero-grid { grid-template-columns: 1fr; gap: 30px; }
+    h1 { font-size: 29px; }
+    .lead { font-size: 16px; }
+    .steps { grid-template-columns: 1fr; }
+    .features { grid-template-columns: 1fr 1fr; }
+    .safety { grid-template-columns: 1fr; }
+    section.block { padding: 34px 0; }
+    h2 { font-size: 23px; }
+  }
+  @media (max-width: 460px) {
+    .features { grid-template-columns: 1fr; }
+    header nav { gap: 12px; font-size: 13px; }
+    .cta { display: block; text-align: center; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap header-in">
+    <div class="logo">BOOTH<span>Review</span></div>
+    <nav aria-label="ページ内リンク">
+      <a href="#how">使い方</a>
+      <a href="#faq">FAQ</a>
+      <a href="/privacy">プライバシー</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <div class="hero">
+    <div class="wrap hero-grid">
+      <div>
+        <p class="eyebrow">BOOTHとは無関係の個人運営・第三者レビュー</p>
+        <h1><span class="phrase">BOOTHの商品ページで、</span><span class="phrase">星評価とレビューが</span><span class="phrase">見える。</span></h1>
+        <p class="lead">BOOTHReviewはChrome拡張です。商品ページと一覧カードに、利用者の星評価とレビューを表示します。買う前に、使った人の声を確認できます。</p>
+        <!-- Chromeウェブストア公開後は、このCTAのリンク先と文言をストアページに差し替える -->
+        <a class="cta" href="https://github.com/LUXDUM/BoothReviewExtension" rel="noopener">Chromeウェブストアで公開準備中</a>
+        <p class="cta-note">現在ストアへ申請中です。リンク先は拡張のGitHubリポジトリで、ソースコードを公開しています。</p>
+      </div>
+      <div class="mock" role="img" aria-label="商品ページにレビューパネルが表示される様子のイメージ">
+        <div class="mock-bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="mock-url">booth.pm/items/…</span></div>
+        <div class="mock-body">
+          <div class="mock-item">
+            <div class="mock-thumb">商品画像</div>
+            <div>
+              <p class="mock-name">サンプル商品（架空）</p>
+              <p class="mock-sub">商品ページを開くと、下にレビューが表示されます。</p>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="panel-head">
+              <span class="panel-title">BOOTHReview レビュー</span>
+              <span class="badge">表示イメージ</span>
+            </div>
+            <div><span class="stars" aria-hidden="true">★★★★★</span><span class="avg">平均評価</span></div>
+            <div class="review">
+              <span class="review-who">表示例A</span><span class="review-stars" aria-hidden="true">★★★★☆</span>
+              <p>ここにレビュー本文が表示されます。</p>
+              <div class="chips"><span>👍</span><span>❤️</span></div>
+            </div>
+            <div class="review">
+              <span class="review-who">表示例B</span><span class="review-stars" aria-hidden="true">★★★★★</span>
+              <p>スクリーンショットを付けて投稿することもできます。</p>
+              <div class="chips"><span>🎉</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <section class="block alt" id="how">
+    <div class="wrap">
+      <h2>使い方</h2>
+      <p class="section-lead">手順は3つだけです。</p>
+      <div class="steps">
+        <div class="step">
+          <span class="step-num">1</span>
+          <h3>拡張を入れる</h3>
+          <p>ChromeにBOOTHReviewを追加します。Chromeウェブストアでの公開を準備中です。</p>
+        </div>
+        <div class="step">
+          <span class="step-num">2</span>
+          <h3>BOOTHの商品ページを開く</h3>
+          <p>商品ページにレビューパネルが、一覧カードに星バッジが表示されます。</p>
+        </div>
+        <div class="step">
+          <span class="step-num">3</span>
+          <h3>レビューを読む／書く</h3>
+          <p>読むだけならログイン不要です。書くときはDiscordでログインします。</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="block">
+    <div class="wrap">
+      <h2>できること</h2>
+      <p class="section-lead">レビューはこのサービスのサーバーに保存され、拡張の中だけで表示されます。</p>
+      <div class="features">
+        <div class="feature"><h3>星1〜5の評価</h3><p>平均評価と件数を、オレンジの星5つで表示します。</p></div>
+        <div class="feature"><h3>一覧カードの星バッジ</h3><p>商品一覧でも、評価のある商品がひと目で分かります。</p></div>
+        <div class="feature"><h3>スクショ最大3枚</h3><p>レビューに画像を付けられます。送信前に自動で圧縮します。</p></div>
+        <div class="feature"><h3>絵文字リアクション</h3><p>👍 ❤️ 😂 など、レビューに気持ちを付けられます。</p></div>
+        <div class="feature"><h3>表示名の変更</h3><p>公開される名前は自分で決められます。いつでも変更・解除できます。</p></div>
+        <div class="feature"><h3>自分のレビューを管理</h3><p>自分のレビューは最上部に固定され、編集と削除ができます。</p></div>
+        <div class="feature"><h3>評価順ソート</h3><p>新しい順と評価順を切り替えて読めます。</p></div>
+        <div class="feature"><h3>未ログインでも閲覧可</h3><p>読むだけならアカウントは要りません。</p></div>
+      </div>
+      <div class="mid-cta">
+        <a class="cta" href="https://github.com/LUXDUM/BoothReviewExtension" rel="noopener">Chromeウェブストアで公開準備中</a>
+        <p class="cta-note">公開までは、GitHubでソースコードを確認できます。</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="block alt">
+    <div class="wrap">
+      <h2>安心材料</h2>
+      <p class="section-lead">扱う情報を最小限にしています。詳しくは<a href="/privacy">プライバシーポリシー</a>に書いています。</p>
+      <ul class="safety">
+        <li>投稿はDiscordログイン制です。取得するのはプロフィール（identify）のみで、メールアドレスは取得しません。</li>
+        <li>公開画面に出るのは表示名とアイコンだけです。Discordのユーザー名とIDは公開しません。</li>
+        <li>BOOTHのログイン情報や注文履歴には触りません。扱うのは商品IDとショップのサブドメインだけです。</li>
+        <li>レビューはこのサービスのサーバーにのみ保存し、BOOTH本体へは送信しません。</li>
+        <li>不適切なレビューは通報でき、通報が一定数に達すると自動で非表示になります。</li>
+        <li>サーバーと拡張のソースコードはGitHubで公開しています。</li>
+      </ul>
+    </div>
+  </section>
+
+  <section class="block faq" id="faq">
+    <div class="wrap">
+      <h2>よくある質問</h2>
+      <p class="section-lead">分からないことは、GitHub Issuesでも聞けます。</p>
+      <details>
+        <summary>BOOTHの公式機能ですか？</summary>
+        <p>いいえ。BOOTHとは無関係の、個人が運営する第三者レビューです。BOOTH本体とは通信せず、レビューがBOOTH側に表示されることもありません。</p>
+      </details>
+      <details>
+        <summary>無料で使えますか？</summary>
+        <p>現在、利用料を取る仕組みはありません。個人運営のため、将来の扱いまで保証するものではありません。</p>
+      </details>
+      <details>
+        <summary>ログインは必須ですか？</summary>
+        <p>レビューを読むだけなら不要です。投稿・リアクション・通報にはDiscordアカウントでのログインが必要です。</p>
+      </details>
+      <details>
+        <summary>どのブラウザで使えますか？</summary>
+        <p>Chrome向けの拡張機能（Manifest V3）です。他のブラウザでの動作は保証していません。</p>
+      </details>
+      <details>
+        <summary>書いたレビューは消せますか？</summary>
+        <p>消せます。ログインした状態で、拡張内からいつでも編集・削除できます。削除すると添付画像もサーバーから消えます。</p>
+      </details>
+      <details>
+        <summary>問い合わせ先はどこですか？</summary>
+        <p>GitHub Issues（<a href="https://github.com/LUXDUM/BoothReview/issues" rel="noopener">LUXDUM/BoothReview</a>）へどうぞ。不具合の報告や要望もこちらで受け付けます。</p>
+      </details>
+    </div>
+  </section>
+
+  <div class="bottom-cta">
+    <h2>買う前に、使った人の声を。</h2>
+    <p>BOOTHReviewはChromeウェブストアでの公開を準備中です。公開まではGitHubでソースコードを公開しています。</p>
+    <a class="cta" href="https://github.com/LUXDUM/BoothReviewExtension" rel="noopener">Chromeウェブストアで公開準備中</a>
+    <p class="cta-note">リンク先は拡張のGitHubリポジトリです。</p>
+  </div>
+</main>
+
+<footer>
+  <div class="wrap">
+    <nav aria-label="フッター">
+      <a href="/privacy">プライバシーポリシー</a>
+      <a href="https://github.com/LUXDUM/BoothReview" rel="noopener">GitHub（サーバー）</a>
+      <a href="https://github.com/LUXDUM/BoothReviewExtension" rel="noopener">GitHub（拡張）</a>
+    </nav>
+    <p>BOOTHReviewはBOOTHとは無関係の個人運営・第三者レビューです。BOOTHの公式サービスではありません。</p>
+  </div>
+</footer>
 </body>
 </html>`;
 

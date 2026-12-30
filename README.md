@@ -4,7 +4,7 @@ BOOTH (booth.pm) の商品ページ上に、このサービス独自のレビュ
 
 - 投稿には Discord アカウントでのログインが必要です (OAuth、scope は identify のみ)。未ログインでは閲覧のみできます
 - BOOTH 本体へは何も送信しません。商品情報の取得や複製・保存もせず、扱うのは商品IDとショップのサブドメインだけです
-- 公開 Web サイトは作りません。閲覧は拡張機能からのみで、公開しているのはプライバシーポリシー等の案内ページだけです
+- 公開 Web サイトは紹介LP（`reviews.luxdum.win/` のトップ）とプライバシーポリシー等の案内ページだけです。レビューの閲覧・投稿自体は拡張機能からのみで、Web 上では読めません
 - レビューにはスクリーンショットを最大3枚添付できます (png / jpeg / webp、各5MBまで)。絵文字リアクションと表示名の変更にも対応しています
 
 Chrome 拡張のソースコードは、別リポジトリの [BoothReviewExtension](https://github.com/LUXDUM/BoothReviewExtension) にあります。
@@ -145,4 +145,4 @@ docker compose up -d db
 
 ## 6. 将来の拡張 (今回は実装しない)
 
-公開 Web サイト、購入確認、Chrome ウェブストアへの公開、Turnstile 導入の再評価。
+購入確認、Chrome ウェブストアへの公開、Turnstile 導入の再評価。

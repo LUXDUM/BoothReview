@@ -1819,297 +1819,281 @@ const LANDING_HTML = `<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>BOOTHReview — BOOTH商品ページに星評価とレビューを表示するChrome拡張</title>
-<meta name="description" content="BOOTHReviewは、BOOTHの商品ページに星評価と第三者レビューを表示・投稿できるChrome拡張です。BOOTHとは無関係の個人運営です。">
+<meta name="description" content="BOOTHReviewは、BOOTHの商品ページと一覧カードに利用者の星評価とレビューを表示するChrome拡張です。BOOTHとは無関係の個人運営・第三者レビューです。">
 <style>
   :root {
     color-scheme: light dark;
     --bg: #f6f1e7;
     --surface: #fffdf8;
-    --surface-2: #efe7d8;
-    --ink: #232620;
-    --ink-2: #3d4038;
-    --muted: #5c6055;
-    --heading: #1e4634;
-    --link: #1c5c3f;
-    --rule: #d8cdb4;
-    --rule-soft: #e3dac6;
-    --panel: #173d2c;
-    --panel-ink: #f6f1e7;
-    --panel-muted: #cfdcc9;
-    --cta-bg: #1e5a40;
-    --cta-bg-hover: #17452f;
-    --cta-bg-active: #123726;
-    --cta-ink: #ffffff;
+    --ink: #22302a;
+    --ink-2: #3d4a43;
+    --muted: #5d6a61;
+    --heading: #173d2c;
+    --green: #173d2c;
+    --green-2: #1e5a40;
+    --green-hover: #17452f;
+    --on-green: #f6f1e7;
+    --on-green-2: #cfdccf;
     --accent: #e8a013;
-    --accent-ink: #8a5c04;
-    --badge-bg: #f3e3bb;
-    --badge-ink: #6b4a08;
-    --icon-ink: #1e5a40;
-    --thumb-a: #e8dfc9;
-    --thumb-b: #cfd8bd;
-    --thumb-ink: #2c4a38;
-    --dot: rgba(30, 70, 52, .13);
-    --focus: #b97a04;
-    --shadow-mock: 0 24px 48px rgba(43, 54, 38, .16), 0 4px 12px rgba(43, 54, 38, .08);
+    --accent-ink: #8a5a00;
+    --rule: #d8cfba;
+    --rule-soft: #e6ddcb;
+    --thumb-bg: #e3e8d8;
+    --thumb-ink: #3d5a46;
+    --badge-bg: #f3e3bd;
+    --badge-ink: #6e4a00;
+    --shadow: 0 24px 48px rgba(23, 61, 44, .22);
+    --serif: "Hiragino Mincho ProN", "Hiragino Mincho Pro", "Yu Mincho", "YuMincho", "Noto Serif JP", serif;
+    --sans: "Hiragino Kaku Gothic ProN", "Hiragino Sans", "Noto Sans JP", system-ui, -apple-system, "Segoe UI", sans-serif;
     --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
-    --serif: "Hiragino Mincho ProN", "Hiragino Mincho Pro", "Yu Mincho", "YuMincho", "Noto Serif JP", "Songti SC", serif;
-    --sans: system-ui, -apple-system, "Segoe UI", "Hiragino Kaku Gothic ProN", "Hiragino Sans", "Noto Sans JP", sans-serif;
   }
   @media (prefers-color-scheme: dark) {
     :root {
-      --bg: #141a16;
+      --bg: #121713;
       --surface: #1b231d;
-      --surface-2: #232e26;
       --ink: #ece7da;
-      --ink-2: #d5d0c2;
-      --muted: #a9ad9e;
-      --heading: #b9d6c0;
-      --link: #8fc7a5;
-      --rule: #3a4a3f;
-      --rule-soft: #2a362f;
-      --panel: #0f2c1f;
-      --panel-ink: #f0ebdd;
-      --panel-muted: #b9cdb4;
-      --cta-bg: #24704e;
-      --cta-bg-hover: #2a7f58;
-      --cta-bg-active: #1e5a40;
-      --accent-ink: #f2b63c;
-      --badge-bg: #3d2f10;
-      --badge-ink: #f2c14e;
-      --icon-ink: #9fd0ae;
-      --thumb-a: #2c3d31;
-      --thumb-b: #223128;
-      --thumb-ink: #cfe0cf;
-      --dot: rgba(185, 214, 192, .12);
-      --focus: #f2b63c;
-      --shadow-mock: 0 24px 48px rgba(0, 0, 0, .45), 0 4px 12px rgba(0, 0, 0, .35);
+      --ink-2: #d3d8cf;
+      --muted: #a9b3a8;
+      --heading: #b7d3bf;
+      --green: #0e2a1e;
+      --green-2: #24704e;
+      --green-hover: #2b8260;
+      --on-green: #f2ecdd;
+      --on-green-2: #b9cbb9;
+      --accent-ink: #f0bc4e;
+      --rule: #39463c;
+      --rule-soft: #2a352d;
+      --thumb-bg: #26332a;
+      --thumb-ink: #b7d3bf;
+      --badge-bg: #4a3a14;
+      --badge-ink: #f3d489;
+      --shadow: 0 24px 48px rgba(0, 0, 0, .45);
     }
   }
   * { box-sizing: border-box; }
   html { scroll-behavior: smooth; }
   body {
-    font-family: var(--sans);
-    margin: 0; background: var(--bg); color: var(--ink); font-size: 16px; line-height: 1.75;
+    margin: 0; background: var(--bg); color: var(--ink);
+    font-family: var(--sans); font-size: 16px; line-height: 1.8;
     -webkit-font-smoothing: antialiased;
   }
-  ::selection { background: var(--badge-bg); color: var(--badge-ink); }
-  a { color: var(--link); text-underline-offset: 3px; transition: color .16s ease, background-color .16s ease; }
-  a:focus-visible, summary:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; border-radius: 2px; }
-  section[id] { scroll-margin-top: 24px; }
-  .wrap { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
+  ::selection { background: var(--accent); color: #173d2c; }
+  a { color: var(--green-2); text-underline-offset: 3px; }
+  @media (prefers-color-scheme: dark) { a { color: #8fc7a5; } }
+  a:focus-visible, summary:focus-visible {
+    outline: 3px solid var(--accent); outline-offset: 3px; border-radius: 4px;
+  }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
+  section { scroll-margin-top: 88px; }
 
-  /* ヘッダー: 面で塗らず、生成り地に細い罫線 */
-  header { border-bottom: 1px solid var(--rule); }
+  /* ヘッダー: 深緑の帯 */
+  header { background: var(--green); color: var(--on-green); position: sticky; top: 0; z-index: 10; }
   .header-in { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding-top: 8px; padding-bottom: 8px; }
-  .logo { font-family: var(--serif); font-size: 20px; font-weight: 700; letter-spacing: .03em; color: var(--heading); white-space: nowrap; }
-  .logo .star { color: var(--accent); font-size: 15px; margin-right: 7px; }
-  .logo span { color: var(--accent-ink); }
+  .logo { font-family: var(--serif); font-size: 20px; font-weight: 700; letter-spacing: .03em; white-space: nowrap; color: var(--on-green); text-decoration: none; display: inline-flex; align-items: center; min-height: 44px; }
+  .logo .star { color: var(--accent); font-size: 15px; margin-right: 8px; }
+  .logo em { font-style: normal; color: var(--accent); }
   header nav { display: flex; gap: 4px; font-size: 14px; }
   header nav a {
-    color: var(--ink-2); text-decoration: none; border-radius: 6px;
+    color: var(--on-green); text-decoration: none; border-radius: 6px;
     display: inline-flex; align-items: center; min-height: 44px; padding: 0 12px;
+    transition: background-color .18s ease;
   }
-  header nav a:active { background: var(--surface-2); }
+  header nav a:active { background: rgba(246, 241, 231, .16); }
 
-  /* ヒーロー: ハーフトーンのドットを右上に薄く敷く */
-  .hero { position: relative; padding: 64px 0 72px; overflow: hidden; }
-  .hero::before {
-    content: ""; position: absolute; inset: 0; pointer-events: none;
-    background-image: radial-gradient(circle, var(--dot) 1.3px, transparent 1.5px);
-    background-size: 14px 14px;
-    -webkit-mask-image: radial-gradient(560px 380px at 88% -10%, #000 0%, transparent 70%);
-    mask-image: radial-gradient(560px 380px at 88% -10%, #000 0%, transparent 70%);
-  }
-  .hero-grid { position: relative; display: grid; grid-template-columns: 1.02fr .98fr; gap: 56px; align-items: center; }
-  .eyebrow {
-    display: flex; align-items: center; gap: 12px;
-    font-size: 12.5px; font-weight: 700; letter-spacing: .14em; color: var(--heading);
-    margin: 0 0 22px;
-  }
-  .eyebrow::after { content: ""; flex: 0 1 64px; border-top: 1px solid var(--rule); }
-  .eyebrow .star { color: var(--accent); letter-spacing: 0; }
+  /* ヒーロー: 深緑の地に、星評価そのものを主役として置く */
+  .hero { background: var(--green); color: var(--on-green); padding: 72px 0 88px; overflow: hidden; }
+  .hero-grid { display: grid; grid-template-columns: minmax(0, 1.08fr) minmax(0, .92fr); gap: 56px; align-items: center; }
+  .unofficial { margin: 0 0 24px; font-size: 13.5px; font-weight: 700; letter-spacing: .04em; color: var(--on-green-2); }
+  .unofficial .star { color: var(--accent); margin-right: 8px; }
   h1 {
-    font-family: var(--serif); font-size: 46px; font-weight: 600;
-    line-height: 1.34; letter-spacing: .02em; margin: 0 0 22px; color: var(--heading);
+    font-family: var(--serif); font-weight: 600; color: var(--on-green);
+    font-size: clamp(23px, 7.2vw, 44px); line-height: 1.42; letter-spacing: .02em;
+    margin: 0 0 24px; text-wrap: balance;
   }
   .phrase { white-space: nowrap; }
-  .lead { font-size: 17px; line-height: 1.85; margin: 0 0 30px; color: var(--ink-2); max-width: 34em; }
+  .hero-stars { font-size: 30px; letter-spacing: 6px; color: var(--accent); line-height: 1; margin: 0 0 24px; }
+  .lead { font-size: 17px; line-height: 1.9; margin: 0 0 32px; color: var(--on-green); max-width: 32em; }
   .cta {
-    display: inline-flex; align-items: center; justify-content: center; min-height: 54px;
-    background: var(--cta-bg); color: var(--cta-ink); font-weight: 700; text-decoration: none;
-    border-radius: 8px; padding: 14px 30px; font-size: 16px;
-    box-shadow: 0 10px 24px rgba(30, 90, 64, .26);
+    display: inline-flex; align-items: center; justify-content: center; min-height: 56px;
+    background: var(--on-green); color: var(--green); font-weight: 700; text-decoration: none;
+    border-radius: 8px; padding: 14px 32px; font-size: 16px; white-space: nowrap;
+    box-shadow: 0 12px 28px rgba(0, 0, 0, .28);
     transition: background-color .18s ease, transform .14s var(--ease-out), box-shadow .18s ease;
   }
-  .cta:active { background: var(--cta-bg-active); transform: scale(.97); box-shadow: 0 4px 12px rgba(30, 90, 64, .24); }
-  .cta-note { font-size: 13px; color: var(--muted); margin: 14px 0 0; }
-  /* 配色の見せ方: 小さなスウォッチ列 */
-  .swatches { display: flex; align-items: center; gap: 0; margin-top: 34px; }
-  .swatches i { display: block; width: 34px; height: 14px; border: 1px solid var(--rule); border-left: none; }
-  .swatches i:first-child { border-left: 1px solid var(--rule); }
-  .swatches .s1 { background: #f6f1e7; }
-  .swatches .s2 { background: #e3e8d8; }
-  .swatches .s3 { background: #7d9b84; }
-  .swatches .s4 { background: #1e5a40; }
-  .swatches .s5 { background: #e8a013; }
-  .swatches span { font-size: 11px; letter-spacing: .18em; color: var(--muted); margin-left: 14px; }
+  .cta:active { transform: scale(.97); box-shadow: 0 4px 12px rgba(0, 0, 0, .3); }
+  .cta-note { font-size: 13.5px; color: var(--on-green-2); margin: 16px 0 0; max-width: 34em; }
 
   /* 商品ページモック */
-  .mock { background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; box-shadow: var(--shadow-mock); overflow: hidden; }
-  .mock-bar { display: flex; align-items: center; gap: 10px; border-bottom: 1px solid var(--rule-soft); padding: 10px 16px; }
+  .mock-wrap { position: relative; }
+  .mock { background: var(--surface); color: var(--ink); border-radius: 12px; box-shadow: var(--shadow); overflow: hidden; }
+  .mock-bar { display: flex; align-items: center; gap: 8px; border-bottom: 1px solid var(--rule-soft); padding: 12px 16px; }
   .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--rule); flex: none; }
   .mock-url {
-    border: 1px solid var(--rule-soft); border-radius: 999px;
+    border: 1px solid var(--rule-soft); border-radius: 999px; margin-left: 6px;
     font-size: 12px; color: var(--muted); padding: 1px 12px;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
-  .mock-body { padding: 22px; }
-  .mock-item { display: flex; gap: 16px; padding-bottom: 18px; border-bottom: 1px solid var(--rule-soft); }
+  .mock-body { padding: 24px; }
+  .mock-item { display: flex; gap: 16px; padding-bottom: 20px; border-bottom: 1px solid var(--rule-soft); }
   .mock-thumb {
-    flex: none; width: 88px; height: 88px; border-radius: 6px;
-    background-color: var(--thumb-b);
-    background-image: radial-gradient(circle, var(--dot) 1.4px, transparent 1.6px);
+    flex: none; width: 88px; height: 88px; border-radius: 8px;
+    background-color: var(--thumb-bg);
+    background-image: radial-gradient(circle, var(--rule) 1.4px, transparent 1.6px);
     background-size: 9px 9px;
-    color: var(--thumb-ink);
-    font-size: 12px; font-weight: 700; display: flex; align-items: center; justify-content: center; text-align: center;
+    color: var(--thumb-ink); font-size: 12px; font-weight: 700;
+    display: flex; align-items: center; justify-content: center; text-align: center;
   }
-  .mock-name { font-family: var(--serif); font-size: 17px; font-weight: 700; color: var(--heading); margin: 2px 0 4px; }
-  .mock-sub { font-size: 13px; color: var(--muted); margin: 0; }
-  .panel { margin-top: 18px; }
+  .mock-name { font-family: var(--serif); font-size: 18px; font-weight: 700; color: var(--heading); margin: 2px 0 4px; }
+  .mock-sub { font-size: 13px; color: var(--muted); margin: 0; line-height: 1.7; }
+  .panel { margin-top: 20px; }
   .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
-  .panel-title { font-size: 12px; font-weight: 700; letter-spacing: .16em; color: var(--heading); }
-  .badge { font-size: 11px; font-weight: 700; color: var(--badge-ink); background: var(--badge-bg); border-radius: 999px; padding: 2px 10px; }
-  .stars { color: var(--accent); font-size: 21px; letter-spacing: 3px; }
+  .panel-title { font-size: 13px; font-weight: 700; letter-spacing: .08em; color: var(--heading); }
+  .badge { font-size: 11px; font-weight: 700; color: var(--badge-ink); background: var(--badge-bg); border-radius: 999px; padding: 2px 10px; white-space: nowrap; }
+  .stars { color: var(--accent); font-size: 22px; letter-spacing: 3px; }
   .avg { font-size: 13px; color: var(--muted); margin-left: 10px; }
   .review { border-top: 1px solid var(--rule-soft); padding: 12px 0 2px; margin-top: 12px; }
   .review-who { font-size: 13px; font-weight: 700; }
   .review-stars { color: var(--accent); font-size: 14px; letter-spacing: 1px; margin-left: 8px; }
-  .review p { font-size: 14px; margin: 3px 0 8px; }
+  .review p { font-size: 14px; margin: 3px 0 8px; line-height: 1.75; }
   .chips { font-size: 13px; }
   .chips span { border: 1px solid var(--rule-soft); border-radius: 999px; padding: 1px 10px; margin-right: 6px; }
+  .mock-badge {
+    position: absolute; top: -16px; right: 24px; z-index: 1;
+    background: var(--accent); color: #173d2c; font-weight: 700; font-size: 14px;
+    border-radius: 999px; padding: 6px 16px; box-shadow: 0 8px 20px rgba(0, 0, 0, .25);
+    white-space: nowrap; margin: 0;
+  }
 
-  /* セクション見出し: 小さな大文字ラベル + 細い罫線、見出しはセリフ */
-  section.block { padding: 72px 0; }
+  /* セクション共通 */
+  section.block { padding: 88px 0; }
   section.block.alt { background: var(--surface); border-top: 1px solid var(--rule-soft); border-bottom: 1px solid var(--rule-soft); }
-  .sec-head { margin-bottom: 40px; }
-  .sec-label { display: flex; align-items: center; gap: 16px; margin-bottom: 18px; }
-  .sec-label span { font-size: 11px; font-weight: 700; letter-spacing: .22em; color: var(--accent-ink); white-space: nowrap; }
-  .sec-label::after { content: ""; flex: 1; border-top: 1px solid var(--rule); }
-  .sec-title { display: grid; grid-template-columns: auto 1fr; gap: 12px 48px; align-items: end; }
-  h2 { font-family: var(--serif); font-size: 32px; font-weight: 600; line-height: 1.4; letter-spacing: .03em; color: var(--heading); margin: 0; white-space: nowrap; }
-  .section-lead { color: var(--muted); margin: 0; max-width: 36em; word-break: auto-phrase; }
-  .section-lead a { white-space: nowrap; }
-
-  /* 手順: 罫線とセリフの番号 */
-  .steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 40px; }
-  .step { border-top: 1px solid var(--heading); padding-top: 20px; }
-  .step-num {
-    display: block; font-family: var(--serif); font-size: 15px; font-weight: 700;
-    letter-spacing: .2em; color: var(--accent-ink); margin-bottom: 14px;
+  h2 {
+    font-family: var(--serif); font-size: clamp(24px, 4.6vw, 36px); font-weight: 600;
+    line-height: 1.45; letter-spacing: .02em; color: var(--heading); margin: 0 0 16px;
+    text-wrap: balance;
   }
-  .step h3 { font-family: var(--serif); font-size: 19px; font-weight: 700; margin: 0 0 8px; color: var(--heading); }
-  .step p { word-break: auto-phrase; font-size: 14.5px; line-height: 1.8; margin: 0; color: var(--ink-2); }
+  .section-lead { color: var(--ink-2); margin: 0 0 48px; max-width: 38em; word-break: auto-phrase; }
 
-  /* 機能: カードの箱をやめ、罫線で区切る。主要3件は大きく、残りは行で */
-  .features-main { display: grid; grid-template-columns: repeat(3, 1fr); gap: 40px; margin-bottom: 8px; }
-  .feature { border-top: 1px solid var(--rule); padding-top: 22px; }
-  .feature-icon { display: block; color: var(--icon-ink); margin-bottom: 16px; }
-  .feature-icon svg { width: 28px; height: 28px; display: block; }
-  .feature h3 { font-family: var(--serif); font-size: 19px; font-weight: 700; margin: 0 0 8px; color: var(--heading); }
-  .feature p { word-break: auto-phrase; font-size: 14.5px; line-height: 1.8; margin: 0; color: var(--ink-2); }
-  .features-sub { display: grid; grid-template-columns: 1fr 1fr; column-gap: 56px; margin-top: 24px; }
-  .feature-sub {
-    display: flex; gap: 16px; align-items: flex-start;
-    border-top: 1px solid var(--rule-soft); padding: 20px 0;
+  /* 使い方: 線でつないだ3手順 */
+  .steps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 40px; position: relative; }
+  .steps::before {
+    content: ""; position: absolute; top: 13px; left: 4%; right: 4%;
+    border-top: 2px solid var(--rule);
   }
-  .feature-sub .feature-icon { margin: 2px 0 0; flex: none; }
-  .feature-sub .feature-icon svg { width: 22px; height: 22px; }
-  .feature-sub h3 { font-size: 15.5px; font-weight: 700; margin: 0 0 4px; color: var(--heading); }
-  .feature-sub p { word-break: auto-phrase; font-size: 13.5px; line-height: 1.75; margin: 0; color: var(--ink-2); }
-  .feature-sub:last-child { grid-column: span 2; }
-  .mid-cta { text-align: center; padding: 52px 0 4px; }
+  .step { position: relative; padding-top: 44px; }
+  .step::before {
+    content: "★"; position: absolute; top: 0; left: 0;
+    width: 28px; height: 28px; border-radius: 50%;
+    background: var(--accent); color: #173d2c; font-size: 14px;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .step h3 { font-size: 18px; margin: 0 0 8px; color: var(--heading); }
+  .step p { margin: 0; color: var(--ink-2); font-size: 15px; word-break: auto-phrase; }
 
-  /* 安心材料: 罫線リスト */
-  .safety { display: grid; grid-template-columns: 1fr 1fr; column-gap: 56px; margin: 0; padding: 0; list-style: none; }
+  /* できること: 主役の帯 + 定義リスト */
+  .feature-hero {
+    background: var(--green); color: var(--on-green); border-radius: 12px;
+    padding: 40px; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 32px; align-items: center;
+    margin-bottom: 16px;
+  }
+  .feature-hero h3 { font-family: var(--serif); font-size: 26px; margin: 0 0 8px; color: var(--on-green); }
+  .feature-hero p { margin: 0; color: var(--on-green-2); max-width: 30em; word-break: auto-phrase; }
+  .feature-hero .big-stars { font-size: 44px; letter-spacing: 6px; color: var(--accent); line-height: 1; white-space: nowrap; margin: 0; }
+  .feature-list { margin: 0; }
+  .feature-row {
+    display: grid; grid-template-columns: 48px minmax(0, 240px) minmax(0, 1fr);
+    gap: 8px 24px; align-items: baseline;
+    padding: 24px 8px; border-bottom: 1px solid var(--rule-soft);
+  }
+  .feature-icon { color: var(--green-2); align-self: center; }
+  @media (prefers-color-scheme: dark) { .feature-icon { color: #8fc7a5; } }
+  .feature-icon svg { width: 26px; height: 26px; display: block; }
+  .feature-row dt { font-weight: 700; font-size: 16.5px; color: var(--heading); word-break: auto-phrase; }
+  .feature-row dd { margin: 0; color: var(--ink-2); font-size: 15px; word-break: auto-phrase; }
+
+  /* 一覧カードの見本 */
+  .list-demo { margin-top: 56px; }
+  .list-demo h3 { font-size: 18px; color: var(--heading); margin: 0 0 8px; }
+  .list-demo p { margin: 0 0 24px; color: var(--ink-2); font-size: 15px; word-break: auto-phrase; }
+  .cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px; }
+  .card { background: var(--bg); border: 1px solid var(--rule-soft); border-radius: 12px; overflow: hidden; }
+  .card-thumb {
+    height: 110px; background-color: var(--thumb-bg);
+    background-image: radial-gradient(circle, var(--rule) 1.4px, transparent 1.6px);
+    background-size: 10px 10px;
+    display: flex; align-items: center; justify-content: center;
+    color: var(--thumb-ink); font-size: 12px; font-weight: 700;
+  }
+  .card-body { padding: 16px; }
+  .card-name { font-weight: 700; font-size: 14.5px; margin: 0 0 6px; }
+  .card-stars { color: var(--accent); font-size: 15px; letter-spacing: 2px; }
+  .card-none { color: var(--muted); font-size: 13px; }
+
+  /* 安心材料: 深緑の帯 */
+  .safety-band { background: var(--green); color: var(--on-green); padding: 88px 0; }
+  .safety-band h2 { color: var(--on-green); }
+  .safety-band .section-lead { color: var(--on-green-2); }
+  .safety-band a { color: var(--accent); }
+  .safety { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 56px; }
   .safety li {
-    position: relative; border-top: 1px solid var(--rule-soft);
-    padding: 16px 0 16px 22px; color: var(--ink-2); font-size: 15px; word-break: auto-phrase;
+    display: flex; gap: 14px; padding: 20px 0;
+    border-top: 1px solid rgba(246, 241, 231, .22);
+    font-size: 15.5px; line-height: 1.85; word-break: auto-phrase;
   }
-  .safety li::before {
-    content: ""; position: absolute; left: 2px; top: 26px;
-    width: 6px; height: 6px; background: var(--accent); transform: rotate(45deg);
-  }
+  .safety svg { flex: none; width: 22px; height: 22px; margin-top: 4px; color: var(--accent); }
 
-  /* FAQ: 箱をやめ、罫線で区切る */
-  .faq-list { border-bottom: 1px solid var(--rule-soft); }
-  .faq details { border-top: 1px solid var(--rule-soft); }
+  /* FAQ: 見出し列 + 開閉列 */
+  .faq-grid { display: grid; grid-template-columns: minmax(0, 320px) minmax(0, 1fr); gap: 64px; align-items: start; }
+  .faq-side { position: sticky; top: 104px; }
+  .faq-side p { color: var(--ink-2); margin: 0; word-break: auto-phrase; }
+  .faq details { border-bottom: 1px solid var(--rule-soft); }
+  .faq details:first-child { border-top: 1px solid var(--rule-soft); }
   .faq summary {
-    font-family: var(--serif); font-size: 17px; font-weight: 700; color: var(--heading);
-    cursor: pointer; list-style: none;
-    display: flex; align-items: center; justify-content: space-between; gap: 16px;
-    min-height: 56px; padding: 14px 4px; transition: color .16s ease;
+    list-style: none; cursor: pointer; position: relative;
+    font-weight: 700; font-size: 16.5px; color: var(--heading);
+    min-height: 56px; display: flex; align-items: center;
+    padding: 14px 44px 14px 4px; transition: color .18s ease;
   }
   .faq summary::-webkit-details-marker { display: none; }
   .faq summary::after {
-    content: ""; flex: none; width: 9px; height: 9px; margin-right: 6px;
+    content: ""; position: absolute; right: 10px; top: 50%;
+    width: 10px; height: 10px; margin-top: -8px;
     border-right: 2px solid var(--accent-ink); border-bottom: 2px solid var(--accent-ink);
     transform: rotate(45deg); transition: transform .2s var(--ease-out);
   }
-  .faq details[open] summary::after { transform: rotate(225deg); }
-  .faq details p { margin: 0; padding: 0 4px 22px; font-size: 15px; color: var(--ink-2); max-width: 44em; }
+  .faq details[open] summary::after { transform: rotate(225deg); margin-top: -3px; }
+  .faq details p { margin: 0; padding: 0 44px 24px 4px; color: var(--ink-2); font-size: 15px; word-break: auto-phrase; }
 
-  /* 下部CTA: 深緑のパネルに生成りの文字 */
-  .bottom-cta {
-    background: var(--panel); color: var(--panel-ink); text-align: center;
-    padding: 80px 24px; position: relative; overflow: hidden;
-  }
-  .bottom-cta::before {
-    content: ""; position: absolute; inset: 0; pointer-events: none;
-    background-image: radial-gradient(circle, rgba(246, 241, 231, .10) 1.3px, transparent 1.5px);
-    background-size: 14px 14px;
-    -webkit-mask-image: radial-gradient(520px 320px at 50% 130%, #000 0%, transparent 70%);
-    mask-image: radial-gradient(520px 320px at 50% 130%, #000 0%, transparent 70%);
-  }
-  .bottom-cta > * { position: relative; }
-  .bottom-cta .sec-label { justify-content: center; max-width: 420px; margin: 0 auto 22px; }
-  .bottom-cta .sec-label span { color: var(--accent); }
-  .bottom-cta .sec-label::before { content: ""; flex: 1; border-top: 1px solid rgba(246, 241, 231, .35); }
-  .bottom-cta .sec-label::after { border-top-color: rgba(246, 241, 231, .35); }
-  .bottom-cta h2 { color: var(--panel-ink); font-size: 36px; white-space: normal; margin-bottom: 16px; }
-  .bottom-cta p { margin: 0 auto 30px; max-width: 36em; color: var(--panel-muted); }
-  .bottom-cta .cta { background: var(--panel-ink); color: var(--panel); box-shadow: none; }
-  .bottom-cta .cta:active { background: var(--badge-bg); }
-  .bottom-cta .cta-note { color: var(--panel-muted); margin-top: 16px; }
+  /* 下部CTA: 星のオレンジ */
+  .bottom-cta { background: var(--accent); color: #173d2c; padding: 88px 0; text-align: center; }
+  .bottom-cta .stars-row { font-size: 26px; letter-spacing: 8px; color: #173d2c; margin: 0 0 24px; line-height: 1; }
+  .bottom-cta h2 { color: #173d2c; margin-bottom: 16px; }
+  .bottom-cta p { margin: 0 auto 32px; max-width: 34em; font-size: 15.5px; word-break: auto-phrase; }
+  .bottom-cta .cta { background: var(--green); color: var(--on-green); box-shadow: 0 12px 28px rgba(23, 61, 44, .35); }
+  .bottom-cta .cta-note { color: #3d3410; margin-left: auto; margin-right: auto; }
 
-  footer { padding: 28px 0 44px; font-size: 14px; color: var(--muted); }
-  footer nav { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 10px; }
+  footer { background: var(--green); color: var(--on-green-2); padding: 48px 0 56px; font-size: 13.5px; }
+  footer nav { display: flex; flex-wrap: wrap; gap: 4px 8px; margin-bottom: 20px; }
   footer nav a {
+    color: var(--on-green); text-decoration: none; border-radius: 6px;
     display: inline-flex; align-items: center; min-height: 44px; padding: 0 10px;
-    border-radius: 6px; text-decoration: none;
+    transition: background-color .18s ease; white-space: nowrap;
   }
-  footer nav a:active { background: var(--surface-2); }
-  footer p { margin: 0; padding: 0 10px; }
+  footer nav a:active { background: rgba(246, 241, 231, .16); }
+  footer p { margin: 0; padding: 0 10px; max-width: 44em; }
 
   @media (hover: hover) and (pointer: fine) {
-    header nav a:hover, footer nav a:hover { background: var(--surface-2); }
-    .cta:hover { background: var(--cta-bg-hover); transform: translateY(-1px); box-shadow: 0 14px 28px rgba(30, 90, 64, .30); }
-    .bottom-cta .cta:hover { background: #ffffff; box-shadow: none; }
-    .faq summary:hover { color: var(--link); }
+    header nav a:hover, footer nav a:hover { background: rgba(246, 241, 231, .12); }
+    .cta:hover { transform: translateY(-1px); box-shadow: 0 16px 32px rgba(0, 0, 0, .32); }
+    .bottom-cta .cta:hover { background: var(--green-hover); }
+    .faq summary:hover { color: var(--green-2); }
   }
   @media (max-width: 900px) {
-    .hero-grid { gap: 40px; }
-    h1 { font-size: 38px; }
-    .features-main, .steps { gap: 28px; }
-  }
-  @media (max-width: 820px) {
-    section.block { padding: 52px 0; }
-    .hero { padding: 44px 0 52px; }
-    .hero-grid { grid-template-columns: minmax(0, 1fr); gap: 36px; }
-    .lead { font-size: 16px; }
-    .sec-title { grid-template-columns: 1fr; gap: 10px; }
-    h2 { font-size: 27px; }
-    .safety { grid-template-columns: 1fr; }
-    .features-sub { column-gap: 32px; }
+    .hero { padding: 56px 0 72px; }
+    .hero-grid { grid-template-columns: minmax(0, 1fr); gap: 48px; }
+    .faq-grid { grid-template-columns: minmax(0, 1fr); gap: 32px; }
+    .faq-side { position: static; }
+    .feature-hero { grid-template-columns: minmax(0, 1fr); gap: 20px; }
   }
   /* スマホ専用レイアウト (375px前後を基準に設計) */
   @media (max-width: 600px) {
@@ -2118,53 +2102,37 @@ const LANDING_HTML = `<!doctype html>
     header nav { gap: 2px; font-size: 13px; }
     header nav a { padding: 0 9px; }
     .nav-faq { display: none; }
-    .hero { padding: 32px 0 44px; }
-    .hero-grid { gap: 30px; }
-    .eyebrow { font-size: 11px; letter-spacing: .06em; margin-bottom: 16px; white-space: nowrap; }
-    h1 { font-size: 28px; line-height: 1.45; margin-bottom: 16px; }
-    .lead { margin-bottom: 24px; }
-    .cta { display: flex; width: 100%; min-height: 56px; }
-    .swatches { margin-top: 28px; }
-    .mock-body { padding: 16px; }
-    .mock-thumb { width: 62px; height: 62px; font-size: 11px; }
-    .mock-item { padding-bottom: 14px; }
-    .panel { margin-top: 14px; }
+    .hero { padding: 40px 0 56px; }
+    .hero-grid { gap: 40px; }
+    .unofficial { font-size: 12.5px; margin-bottom: 20px; }
+    h1 { line-height: 1.5; margin-bottom: 20px; }
+    .hero-stars { font-size: 24px; letter-spacing: 5px; margin-bottom: 20px; }
+    .lead { font-size: 16px; margin-bottom: 28px; }
+    .cta { display: flex; width: 100%; min-height: 56px; padding: 14px 16px; }
+    .mock-badge { top: -14px; right: 14px; font-size: 13px; padding: 5px 14px; }
+    .mock-body { padding: 18px; }
+    .mock-thumb { width: 64px; height: 64px; font-size: 11px; }
     .review-extra { display: none; }
-    section.block { padding: 48px 0; }
-    .sec-head { margin-bottom: 30px; }
-    h2 { font-size: 25px; }
-    .steps { grid-template-columns: 1fr; gap: 0; }
-    .step {
-      display: grid; grid-template-columns: 44px 1fr; column-gap: 14px;
-      border-top: none; border-bottom: 1px solid var(--rule-soft);
-      padding: 18px 0;
-    }
-    .step:first-child { padding-top: 2px; }
-    .step:last-child { border-bottom: none; padding-bottom: 2px; }
-    .step-num { grid-row: 1 / 3; margin: 0; padding-top: 5px; }
+    section.block, .safety-band, .bottom-cta { padding: 56px 0; }
+    .section-lead { margin-bottom: 36px; }
+    .steps { grid-template-columns: minmax(0, 1fr); gap: 0; }
+    .steps::before { top: 4%; bottom: 4%; left: 13px; right: auto; border-top: none; border-left: 2px solid var(--rule); }
+    .step { padding: 0 0 32px 48px; }
+    .step:last-child { padding-bottom: 0; }
     .step h3 { margin-bottom: 4px; }
-    .features-main { grid-template-columns: 1fr 1fr; gap: 26px 20px; }
-    .features-main .feature:first-child { grid-column: span 2; }
-    .feature { padding-top: 18px; }
-    .feature-icon { margin-bottom: 12px; }
-    .feature-icon svg { width: 24px; height: 24px; }
-    .feature h3 { font-size: 16.5px; word-break: auto-phrase; }
-    .feature p { font-size: 13.5px; }
-    .features-sub { grid-template-columns: 1fr 1fr; column-gap: 20px; margin-top: 14px; }
-    .feature-sub { flex-direction: column; gap: 10px; padding: 16px 0; }
-    .feature-sub:last-child { grid-column: span 2; }
-    .feature-sub h3 { word-break: auto-phrase; }
-    .mid-cta { padding-top: 40px; }
-    .safety li { font-size: 14.5px; padding: 14px 0 14px 20px; }
-    .safety li::before { top: 24px; }
-    .faq summary { font-size: 15.5px; min-height: 54px; padding: 12px 2px; }
-    .faq details p { padding: 0 2px 18px; font-size: 14.5px; }
-    .bottom-cta { padding: 60px 20px; }
-    .bottom-cta h2 { font-size: 28px; }
+    .feature-hero { padding: 28px 24px; }
+    .feature-hero h3 { font-size: 22px; }
+    .feature-hero .big-stars { font-size: 34px; letter-spacing: 4px; }
+    .feature-row { grid-template-columns: 40px minmax(0, 1fr); padding: 20px 4px; }
+    .feature-row dd { grid-column: 2; }
+    .cards { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+    .card { display: grid; grid-template-columns: 104px minmax(0, 1fr); }
+    .card-thumb { height: auto; min-height: 96px; }
+    .safety { grid-template-columns: minmax(0, 1fr); }
+    .safety li { font-size: 15px; padding: 18px 0; }
+    .faq summary { font-size: 15.5px; min-height: 54px; }
+    .faq details p { padding-right: 4px; font-size: 14.5px; }
     footer nav a { padding: 0 8px; }
-  }
-  @media (max-width: 340px) {
-    h1 { font-size: 24px; }
   }
   @media (prefers-reduced-motion: reduce) {
     html { scroll-behavior: auto; }
@@ -2176,7 +2144,7 @@ const LANDING_HTML = `<!doctype html>
 <body>
 <header>
   <div class="wrap header-in">
-    <div class="logo"><span class="star" aria-hidden="true">★</span>BOOTH<span>Review</span></div>
+    <a class="logo" href="/"><span class="star" aria-hidden="true">★</span>BOOTH<em>Review</em></a>
     <nav aria-label="ページ内リンク">
       <a href="#how">使い方</a>
       <a href="#faq" class="nav-faq">FAQ</a>
@@ -2185,19 +2153,20 @@ const LANDING_HTML = `<!doctype html>
   </div>
 </header>
 
-<main>
-  <div class="hero">
-    <div class="wrap hero-grid">
-      <div>
-        <p class="eyebrow"><span class="star" aria-hidden="true">★</span>BOOTHとは無関係の個人運営・第三者レビュー</p>
-        <h1><span class="phrase">BOOTHの商品ページで、</span><span class="phrase">星評価とレビューが</span><span class="phrase">見える。</span></h1>
-        <p class="lead">BOOTHReviewはChrome拡張です。商品ページと一覧カードに、利用者の星評価とレビューを表示します。買う前に、使った人の声を確認できます。</p>
-        <!-- Chromeウェブストア公開後は、このCTAのリンク先と文言をストアページに差し替える -->
-        <a class="cta" href="https://github.com/LUXDUM/BoothReviewExtension" rel="noopener">Chromeウェブストアで公開準備中</a>
-        <p class="cta-note">現在ストアで審査中です。リンク先は拡張のGitHubリポジトリで、ソースコードを公開しています。</p>
-        <div class="swatches" aria-hidden="true"><i class="s1"></i><i class="s2"></i><i class="s3"></i><i class="s4"></i><i class="s5"></i><span>REVIEWS, IN PLACE</span></div>
-      </div>
-      <div class="mock" role="img" aria-label="商品ページにレビューパネルが表示される様子のイメージ">
+<div class="hero">
+  <div class="wrap hero-grid">
+    <div>
+      <p class="unofficial"><span class="star" aria-hidden="true">★</span>BOOTHとは無関係の個人運営・第三者レビュー</p>
+      <h1><span class="phrase">BOOTHの商品ページで、</span><br><span class="phrase">星評価とレビューが</span><br><span class="phrase">見える。</span></h1>
+      <p class="hero-stars" aria-hidden="true">★★★★★</p>
+      <p class="lead">BOOTHReviewはChrome拡張です。商品ページと一覧カードに、利用者の星評価とレビューを表示します。買う前に、使った人の声を確認できます。</p>
+      <!-- ストア公開後にリンク先と文言を差し替える -->
+      <a class="cta" href="https://github.com/LUXDUM/BoothReviewExtension">Chromeウェブストアで公開準備中</a>
+      <p class="cta-note">現在ストアで審査中です。リンク先は拡張のGitHubリポジトリで、ソースコードを公開しています。</p>
+    </div>
+    <div class="mock-wrap">
+      <p class="mock-badge" aria-hidden="true">★ レビュー表示中</p>
+      <div class="mock" role="img" aria-label="商品ページの下に星評価とレビューのパネルが表示される様子の表示イメージ">
         <div class="mock-bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="mock-url">booth.pm/items/…</span></div>
         <div class="mock-body">
           <div class="mock-item">
@@ -2208,141 +2177,138 @@ const LANDING_HTML = `<!doctype html>
             </div>
           </div>
           <div class="panel">
-            <div class="panel-head">
-              <span class="panel-title">BOOTHREVIEW レビュー</span>
-              <span class="badge">表示イメージ</span>
-            </div>
-            <div><span class="stars" aria-hidden="true">★★★★★</span><span class="avg">平均評価</span></div>
+            <div class="panel-head"><span class="panel-title">BOOTHReview レビュー</span><span class="badge">表示イメージ</span></div>
+            <p style="margin:8px 0 0"><span class="stars">★★★★★</span><span class="avg">平均評価</span></p>
             <div class="review">
-              <span class="review-who">表示例A</span><span class="review-stars" aria-hidden="true">★★★★☆</span>
+              <span class="review-who">表示例A</span><span class="review-stars">★★★★☆</span>
               <p>ここにレビュー本文が表示されます。</p>
-              <div class="chips"><span>👍</span><span>❤️</span></div>
+              <p class="chips"><span>👍</span><span>❤️</span></p>
             </div>
             <div class="review review-extra">
-              <span class="review-who">表示例B</span><span class="review-stars" aria-hidden="true">★★★★★</span>
+              <span class="review-who">表示例B</span><span class="review-stars">★★★★★</span>
               <p>スクリーンショットを付けて投稿することもできます。</p>
-              <div class="chips"><span>🎉</span></div>
+              <p class="chips"><span>🎉</span></p>
             </div>
           </div>
         </div>
       </div>
     </div>
   </div>
+</div>
 
-  <section class="block alt" id="how">
-    <div class="wrap">
-      <div class="sec-head">
-        <div class="sec-label"><span>HOW IT WORKS</span></div>
-        <div class="sec-title">
-          <h2>使い方</h2>
-          <p class="section-lead">手順は3つだけです。</p>
-        </div>
+<section class="block" id="how">
+  <div class="wrap">
+    <h2>使い方は、入れて開くだけ</h2>
+    <p class="section-lead">設定は要りません。拡張を入れたら、いつもの商品ページにレビューが付きます。</p>
+    <div class="steps">
+      <div class="step">
+        <h3>拡張を入れる</h3>
+        <p>ChromeにBOOTHReviewを追加します。Chromeウェブストアでは現在審査中です。</p>
       </div>
-      <div class="steps">
-        <div class="step">
-          <span class="step-num" aria-hidden="true">01</span>
-          <h3>拡張を入れる</h3>
-          <p>ChromeにBOOTHReviewを追加します。Chromeウェブストアでは現在審査中です。</p>
+      <div class="step">
+        <h3>BOOTHの商品ページを開く</h3>
+        <p>商品ページにレビューパネルが、一覧カードに星バッジが表示されます。</p>
+      </div>
+      <div class="step">
+        <h3>レビューを読む／書く</h3>
+        <p>読むだけならログイン不要です。書くときはDiscordでログインします。</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="block alt" id="features">
+  <div class="wrap">
+    <h2>できること</h2>
+    <p class="section-lead">レビューはこのサービスのサーバーに保存され、拡張の中だけで表示されます。</p>
+    <div class="feature-hero">
+      <div>
+        <h3>星1〜5の評価</h3>
+        <p>平均評価と件数を、オレンジの星5つで表示します。商品ページでも一覧でも、評価の有無が先に分かります。</p>
+      </div>
+      <p class="big-stars" aria-hidden="true">★★★★★</p>
+    </div>
+    <dl class="feature-list">
+      <div class="feature-row">
+        <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4h7l9 9-7 7-9-9z"/><circle cx="8.5" cy="8.5" r="1.6"/></svg></span>
+        <dt>一覧カードの星バッジ</dt>
+        <dd>商品一覧でも、評価のある商品がひと目で分かります。</dd>
+      </div>
+      <div class="feature-row">
+        <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10" r="1.6"/><path d="M21 16l-5-5-9 9"/></svg></span>
+        <dt>スクショ最大3枚</dt>
+        <dd>レビューに画像を付けられます。送信前に自動で圧縮します。</dd>
+      </div>
+      <div class="feature-row">
+        <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8.5 14.5c1 1.2 2.2 1.8 3.5 1.8s2.5-.6 3.5-1.8"/><circle cx="9" cy="9.5" r=".6" fill="currentColor"/><circle cx="15" cy="9.5" r=".6" fill="currentColor"/></svg></span>
+        <dt>絵文字リアクション</dt>
+        <dd>👍 ❤️ 😂 など、レビューに気持ちを付けられます。</dd>
+      </div>
+      <div class="feature-row">
+        <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="11" r="2"/><path d="M5.5 17c.6-1.4 1.7-2 3-2s2.4.6 3 2M14.5 9.5h4M14.5 13h4"/></svg></span>
+        <dt>表示名の変更</dt>
+        <dd>公開される名前は自分で決められます。いつでも変更・解除できます。</dd>
+      </div>
+      <div class="feature-row">
+        <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg></span>
+        <dt>自分のレビューを管理</dt>
+        <dd>自分のレビューは最上部に固定され、編集と削除ができます。</dd>
+      </div>
+      <div class="feature-row">
+        <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h10M4 12h7M4 18h4"/><path d="M17 4v13M13.5 13.5L17 17l3.5-3.5"/></svg></span>
+        <dt>評価順ソート</dt>
+        <dd>新しい順と評価順を切り替えて読めます。</dd>
+      </div>
+      <div class="feature-row">
+        <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/></svg></span>
+        <dt>未ログインでも閲覧可</dt>
+        <dd>読むだけならアカウントは要りません。</dd>
+      </div>
+    </dl>
+
+    <div class="list-demo">
+      <h3>一覧でも、星が先に見える</h3>
+      <p>商品一覧のカードに星バッジが付くので、開く前に評価の有無が分かります。下は表示イメージです。</p>
+      <div class="cards" role="img" aria-label="一覧カードに星バッジが付く様子の表示イメージ">
+        <div class="card">
+          <div class="card-thumb">商品画像</div>
+          <div class="card-body"><p class="card-name">サンプル商品A（架空）</p><span class="card-stars">★★★★★</span></div>
         </div>
-        <div class="step">
-          <span class="step-num" aria-hidden="true">02</span>
-          <h3>BOOTHの商品ページを開く</h3>
-          <p>商品ページにレビューパネルが、一覧カードに星バッジが表示されます。</p>
+        <div class="card">
+          <div class="card-thumb">商品画像</div>
+          <div class="card-body"><p class="card-name">サンプル商品B（架空）</p><span class="card-stars">★★★★☆</span></div>
         </div>
-        <div class="step">
-          <span class="step-num" aria-hidden="true">03</span>
-          <h3>レビューを読む／書く</h3>
-          <p>読むだけならログイン不要です。書くときはDiscordでログインします。</p>
+        <div class="card">
+          <div class="card-thumb">商品画像</div>
+          <div class="card-body"><p class="card-name">サンプル商品C（架空）</p><span class="card-none">まだ評価はありません</span></div>
         </div>
       </div>
     </div>
-  </section>
+  </div>
+</section>
 
-  <section class="block">
-    <div class="wrap">
-      <div class="sec-head">
-        <div class="sec-label"><span>FEATURES</span></div>
-        <div class="sec-title">
-          <h2>できること</h2>
-          <p class="section-lead">レビューはこのサービスのサーバーに保存され、拡張の中だけで表示されます。</p>
-        </div>
-      </div>
-      <div class="features-main">
-        <div class="feature">
-          <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.6l2.5 5.2 5.7.8-4.1 4 1 5.7-5.1-2.7-5.1 2.7 1-5.7-4.1-4 5.7-.8z"/></svg></span>
-          <h3>星1〜5の評価</h3>
-          <p>平均評価と件数を、オレンジの星5つで表示します。</p>
-        </div>
-        <div class="feature">
-          <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.6 12.2L12.2 20.6a1.8 1.8 0 0 1-2.5 0L3.4 14.3V4h10.3l6.9 6.9a1.8 1.8 0 0 1 0 1.3z"/><circle cx="7.6" cy="8.2" r="1.4"/></svg></span>
-          <h3>一覧カードの星バッジ</h3>
-          <p>商品一覧でも、評価のある商品がひと目で分かります。</p>
-        </div>
-        <div class="feature">
-          <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="5" width="17" height="14" rx="2"/><circle cx="8.6" cy="10" r="1.6"/><path d="M4 17.5l4.8-4.3 3.4 3 3-2.6 4.8 4.4"/></svg></span>
-          <h3>スクショ最大3枚</h3>
-          <p>レビューに画像を付けられます。送信前に自動で圧縮します。</p>
-        </div>
-      </div>
-      <div class="features-sub">
-        <div class="feature-sub">
-          <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20.2S4 15.4 4 9.9A4.4 4.4 0 0 1 12 7a4.4 4.4 0 0 1 8 2.9c0 5.5-8 10.3-8 10.3z"/></svg></span>
-          <div><h3>絵文字リアクション</h3><p>👍 ❤️ 😂 など、レビューに気持ちを付けられます。</p></div>
-        </div>
-        <div class="feature-sub">
-          <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5.5" width="18" height="13" rx="2"/><circle cx="8.4" cy="10.6" r="1.9"/><path d="M5.6 16.2c.6-1.4 1.6-2.1 2.8-2.1s2.2.7 2.8 2.1M14.6 9.8h4M14.6 13.4h4"/></svg></span>
-          <div><h3>表示名の変更</h3><p>公開される名前は自分で決められます。いつでも変更・解除できます。</p></div>
-        </div>
-        <div class="feature-sub">
-          <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6h11M9 12h11M9 18h11"/><path d="M3.6 6l1.2 1.2L7 5M3.6 12l1.2 1.2L7 11M3.6 18l1.2 1.2L7 17"/></svg></span>
-          <div><h3>自分のレビューを管理</h3><p>自分のレビューは最上部に固定され、編集と削除ができます。</p></div>
-        </div>
-        <div class="feature-sub">
-          <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 4v13M4.2 14.2L7 17l2.8-2.8M17 20V7M14.2 9.8L17 7l2.8 2.8"/></svg></span>
-          <div><h3>評価順ソート</h3><p>新しい順と評価順を切り替えて読めます。</p></div>
-        </div>
-        <div class="feature-sub">
-          <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.8 12S6 5.8 12 5.8 21.2 12 21.2 12 18 18.2 12 18.2 2.8 12 2.8 12z"/><circle cx="12" cy="12" r="3"/></svg></span>
-          <div><h3>未ログインでも閲覧可</h3><p>読むだけならアカウントは要りません。</p></div>
-        </div>
-      </div>
-      <div class="mid-cta">
-        <a class="cta" href="https://github.com/LUXDUM/BoothReviewExtension" rel="noopener">Chromeウェブストアで公開準備中</a>
-        <p class="cta-note">ストアで審査中です。公開までは、GitHubでソースコードを確認できます。</p>
-      </div>
+<section class="safety-band" id="privacy-note">
+  <div class="wrap">
+    <h2>扱う情報は、最小限に</h2>
+    <p class="section-lead">詳しくは<a href="/privacy">プライバシーポリシー</a>に書いています。要点はこの6つです。</p>
+    <ul class="safety">
+      <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12.5l5 5L20 6.5"/></svg><span>投稿はDiscordログイン制です。取得するのはプロフィール（identify）のみで、メールアドレスは取得しません。</span></li>
+      <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12.5l5 5L20 6.5"/></svg><span>公開画面に出るのは表示名とアイコンだけです。Discordのユーザー名とIDは公開しません。</span></li>
+      <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12.5l5 5L20 6.5"/></svg><span>BOOTHのログイン情報や注文履歴には触りません。扱うのは商品IDとショップのサブドメインだけです。</span></li>
+      <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12.5l5 5L20 6.5"/></svg><span>レビューはこのサービスのサーバーにのみ保存し、BOOTH本体へは送信しません。</span></li>
+      <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12.5l5 5L20 6.5"/></svg><span>不適切なレビューは通報でき、通報が一定数に達すると自動で非表示になります。</span></li>
+      <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12.5l5 5L20 6.5"/></svg><span>サーバーと拡張のソースコードはGitHubで公開しています。</span></li>
+    </ul>
+  </div>
+</section>
+
+<section class="block" id="faq">
+  <div class="wrap faq-grid">
+    <div class="faq-side">
+      <h2>よくある質問</h2>
+      <p>分からないことは、<a href="https://github.com/LUXDUM/BoothReview/issues">GitHub Issues</a>でも聞けます。</p>
     </div>
-  </section>
-
-  <section class="block alt">
-    <div class="wrap">
-      <div class="sec-head">
-        <div class="sec-label"><span>PRIVACY</span></div>
-        <div class="sec-title">
-          <h2>安心材料</h2>
-          <p class="section-lead">扱う情報を最小限にしています。詳しくは<a href="/privacy">プライバシーポリシー</a>に書いています。</p>
-        </div>
-      </div>
-      <ul class="safety">
-        <li>投稿はDiscordログイン制です。取得するのはプロフィール（identify）のみで、メールアドレスは取得しません。</li>
-        <li>公開画面に出るのは表示名とアイコンだけです。Discordのユーザー名とIDは公開しません。</li>
-        <li>BOOTHのログイン情報や注文履歴には触りません。扱うのは商品IDとショップのサブドメインだけです。</li>
-        <li>レビューはこのサービスのサーバーにのみ保存し、BOOTH本体へは送信しません。</li>
-        <li>不適切なレビューは通報でき、通報が一定数に達すると自動で非表示になります。</li>
-        <li>サーバーと拡張のソースコードはGitHubで公開しています。</li>
-      </ul>
-    </div>
-  </section>
-
-  <section class="block faq" id="faq">
-    <div class="wrap">
-      <div class="sec-head">
-        <div class="sec-label"><span>FAQ</span></div>
-        <div class="sec-title">
-          <h2>よくある質問</h2>
-          <p class="section-lead">分からないことは、GitHub Issuesでも聞けます。</p>
-        </div>
-      </div>
-      <div class="faq-list">
+    <div class="faq">
       <details>
         <summary>BOOTHの公式機能ですか？</summary>
         <p>いいえ。BOOTHとは無関係の、個人が運営する第三者レビューです。BOOTH本体とは通信せず、レビューがBOOTH側に表示されることもありません。</p>
@@ -2365,27 +2331,28 @@ const LANDING_HTML = `<!doctype html>
       </details>
       <details>
         <summary>問い合わせ先はどこですか？</summary>
-        <p>GitHub Issues（<a href="https://github.com/LUXDUM/BoothReview/issues" rel="noopener">LUXDUM/BoothReview</a>）へどうぞ。不具合の報告や要望もこちらで受け付けます。</p>
+        <p>GitHub Issues（<a href="https://github.com/LUXDUM/BoothReview/issues">LUXDUM/BoothReview</a>）へどうぞ。不具合の報告や要望もこちらで受け付けます。</p>
       </details>
-      </div>
     </div>
-  </section>
+  </div>
+</section>
 
-  <div class="bottom-cta">
-    <div class="sec-label"><span>BEFORE YOU BUY</span></div>
+<div class="bottom-cta">
+  <div class="wrap">
+    <p class="stars-row" aria-hidden="true">★★★★★</p>
     <h2>買う前に、使った人の声を。</h2>
     <p>BOOTHReviewはChromeウェブストアで審査中です。公開まではGitHubでソースコードを公開しています。</p>
-    <a class="cta" href="https://github.com/LUXDUM/BoothReviewExtension" rel="noopener">Chromeウェブストアで公開準備中</a>
+    <a class="cta" href="https://github.com/LUXDUM/BoothReviewExtension">Chromeウェブストアで公開準備中</a>
     <p class="cta-note">リンク先は拡張のGitHubリポジトリです。</p>
   </div>
-</main>
+</div>
 
 <footer>
   <div class="wrap">
     <nav aria-label="フッター">
       <a href="/privacy">プライバシーポリシー</a>
-      <a href="https://github.com/LUXDUM/BoothReview" rel="noopener">GitHub（サーバー）</a>
-      <a href="https://github.com/LUXDUM/BoothReviewExtension" rel="noopener">GitHub（拡張）</a>
+      <a href="https://github.com/LUXDUM/BoothReview">GitHub（サーバー）</a>
+      <a href="https://github.com/LUXDUM/BoothReviewExtension">GitHub（拡張）</a>
     </nav>
     <p>BOOTHReviewはBOOTHとは無関係の個人運営・第三者レビューです。BOOTHの公式サービスではありません。</p>
   </div>

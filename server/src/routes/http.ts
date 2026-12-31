@@ -2161,8 +2161,8 @@ const LANDING_HTML = `<!doctype html>
       <p class="hero-stars" aria-hidden="true">★★★★★</p>
       <p class="lead">BOOTHReviewはChrome拡張です。商品ページと一覧カードに、利用者の星評価とレビューを表示します。買う前に、使った人の声を確認できます。</p>
       <!-- ストア公開後にリンク先と文言を差し替える -->
-      <a class="cta" href="https://github.com/LUXDUM/BoothReviewExtension">Chromeウェブストアで公開準備中</a>
-      <p class="cta-note">現在ストアで審査中です。リンク先は拡張のGitHubリポジトリで、ソースコードを公開しています。</p>
+      <a class="cta" href="https://chromewebstore.google.com/detail/plojdmedadikcmblfobdojambndigklc">Chromeウェブストアで追加する</a>
+      <p class="cta-note">ストアからそのまま追加できます。ソースコードはGitHubで公開しています。</p>
     </div>
     <div class="mock-wrap">
       <p class="mock-badge" aria-hidden="true">★ レビュー表示中</p>
@@ -2203,7 +2203,7 @@ const LANDING_HTML = `<!doctype html>
     <div class="steps">
       <div class="step">
         <h3>拡張を入れる</h3>
-        <p>ChromeにBOOTHReviewを追加します。Chromeウェブストアでは現在審査中です。</p>
+        <p>ChromeウェブストアからBOOTHReviewを追加します。</p>
       </div>
       <div class="step">
         <h3>BOOTHの商品ページを開く</h3>
@@ -2323,7 +2323,7 @@ const LANDING_HTML = `<!doctype html>
       </details>
       <details>
         <summary>どのブラウザで使えますか？</summary>
-        <p>Chrome向けの拡張機能（Manifest V3）です。Chromeウェブストアで審査中です。他のブラウザでの動作は保証していません。</p>
+        <p>Chrome向けの拡張機能（Manifest V3）です。Chromeウェブストアで公開中です。他のブラウザでの動作は保証していません。</p>
       </details>
       <details>
         <summary>書いたレビューは消せますか？</summary>
@@ -2341,8 +2341,8 @@ const LANDING_HTML = `<!doctype html>
   <div class="wrap">
     <p class="stars-row" aria-hidden="true">★★★★★</p>
     <h2>買う前に、使った人の声を。</h2>
-    <p>BOOTHReviewはChromeウェブストアで審査中です。公開まではGitHubでソースコードを公開しています。</p>
-    <a class="cta" href="https://github.com/LUXDUM/BoothReviewExtension">Chromeウェブストアで公開準備中</a>
+    <p>BOOTHReviewはChromeウェブストアで公開中です。ソースコードはGitHubで公開しています。</p>
+    <a class="cta" href="https://chromewebstore.google.com/detail/plojdmedadikcmblfobdojambndigklc">Chromeウェブストアで追加する</a>
     <p class="cta-note">リンク先は拡張のGitHubリポジトリです。</p>
   </div>
 </div>

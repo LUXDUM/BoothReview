@@ -54,9 +54,10 @@ describe("GET /", () => {
 
   it("has the store-pending CTA, how-to, features, safety and FAQ", async () => {
     const html = await (await app.request("/")).text();
-    // ストア審査中のためCTAは公開準備中で、拡張リポジトリへリンクする
-    expect(html).toContain("Chromeウェブストアで公開準備中");
-    expect(html).toContain("現在ストアで審査中です");
+    // 審査通過済みのためCTAはストア掲載ページへリンクする
+    expect(html).toContain("Chromeウェブストアで追加する");
+    expect(html).toContain("https://chromewebstore.google.com/detail/plojdmedadikcmblfobdojambndigklc");
+    expect(html).not.toContain("審査中");
     expect(html).not.toContain("申請中");
     expect(html).toContain("https://github.com/LUXDUM/BoothReviewExtension");
     // 機能アイコンはインラインSVG、ダークモード対応
